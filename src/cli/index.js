@@ -35,7 +35,7 @@ ${color.bold('USAGE')}
 
 ${color.bold('SETUP')}
   init                 Index, register MCP, write agent instructions
-                       ${color.dim('--agent claude|copilot|opencode|cursor|windsurf|all')}
+                       ${color.dim('--agent claude|antigravity|pi|opencode|codex|gemini|copilot|cursor|windsurf|all')}
   index [--force]      Build or rebuild the index
   update               Re-index only what changed
   watch                Keep the index fresh as files change

@@ -12,7 +12,9 @@
  */
 
 import path from 'node:path';
-import { installSkill, uninstallSkill, skillStatus, SCOPES } from '../../skills.js';
+import {
+  installSkill, uninstallSkill, skillStatus, resolveSkillTargets, SCOPES, TARGET_IDS,
+} from '../../skills.js';
 import { out, json, color } from '../ui.js';
 
 export async function run(args) {
@@ -32,17 +34,20 @@ export async function run(args) {
 }
 
 function install(root, scope, args) {
-  const result = installSkill(root, { scope });
-  const tag = {
-    created: color.green('created '),
-    updated: color.green('updated '),
-    current: color.dim('current '),
-  }[result.status];
+  const targets = resolveSkillTargets(args.agent);
+  const results = targets.map((target) => installSkill(root, { scope, target }));
 
   out('');
-  out(`  ${tag}  ${result.file}  ${color.dim(SCOPES[scope].label)}`);
+  for (const result of results) {
+    const tag = {
+      created: color.green('created '),
+      updated: color.green('updated '),
+      current: color.dim('current '),
+    }[result.status];
+    out(`  ${tag}  ${result.file}  ${color.dim(SCOPES[scope].label)}`);
+  }
   out('');
-  if (result.status === 'current') {
+  if (results.every((r) => r.status === 'current')) {
     out(color.dim('  The skill is already up to date.'));
   } else {
     out('  The harness discovers it on its own — no restart needed.');
@@ -51,23 +56,27 @@ function install(root, scope, args) {
 }
 
 function uninstall(root, scope, args) {
-  const result = uninstallSkill(root, { scope });
-  const tag = {
-    removed: color.green('removed '),
-    absent: color.dim('absent  '),
-    foreign: color.yellow('skipped '),
-  }[result.status];
+  const targets = resolveSkillTargets(args.agent);
+  const results = targets.map((target) => uninstallSkill(root, { scope, target }));
 
   out('');
-  out(`  ${tag}  ${result.file}  ${color.dim(SCOPES[scope].label)}`);
-  if (result.status === 'foreign') {
-    out(color.yellow('  Not a cgraph skill — left untouched. Remove it by hand.'));
+  for (const result of results) {
+    const tag = {
+      removed: color.green('removed '),
+      absent: color.dim('absent  '),
+      foreign: color.yellow('skipped '),
+    }[result.status];
+    out(`  ${tag}  ${result.file}  ${color.dim(SCOPES[scope].label)}`);
+    if (result.status === 'foreign') {
+      out(color.yellow('  Not a cgraph skill — left untouched. Remove it by hand.'));
+    }
   }
   out('');
 }
 
 function status(root, args) {
-  const rows = skillStatus(root);
+  const targets = args.agent ? resolveSkillTargets(args.agent) : TARGET_IDS;
+  const rows = skillStatus(root, { targets });
   if (args.json) return json(rows);
 
   out('');
@@ -83,8 +92,9 @@ function status(root, args) {
     out(`  ${tag}  ${r.scope.padEnd(8)} ${r.file}`);
   }
   out('');
-  out(color.dim('  cgraph skill install      add the skill to this project'));
-  out(color.dim('  cgraph skill install --global   add it to your machine'));
+  out(color.dim('  cgraph skill install                   add to .claude/skills/'));
+  out(color.dim('  cgraph skill install --agent agents    add to .agents/skills/ (Antigravity, Pi, opencode, Codex, Gemini)'));
+  out(color.dim('  cgraph skill install --agent all --global   install machine-wide for every harness'));
   out('');
 }
 
@@ -92,17 +102,20 @@ function help() {
   out(`
 ${color.bold('cgraph skill')} — install cgraph as an Agent Skill
 
-  cgraph skill install             Add SKILL.md to this project (.claude/skills)
-  cgraph skill install --global    Add it to your machine (~/.claude/skills)
-  cgraph skill uninstall           Remove the project skill
-  cgraph skill status              Show where the skill is installed
+  cgraph skill install                         Add SKILL.md to .claude/skills/
+  cgraph skill install --agent antigravity     Add SKILL.md to .agents/skills/ (Antigravity, Pi, opencode, Codex, Gemini)
+  cgraph skill install --agent all             Install to both .claude/skills/ and .agents/skills/
+  cgraph skill install --global                Install machine-wide (~/.claude/skills/ or ~/.agents/skills/)
+  cgraph skill uninstall [--agent <name>]      Remove the installed skill
+  cgraph skill status                          Show where the skill is installed
 
   A Skill is the lightest integration: one file, discovered by the harness with
   no MCP config, no restart, and no permission prompt. It teaches the agent to
   run the \`cgraph\` CLI. Use \`init\` for the MCP tools as well.
 
 ${color.bold('OPTIONS')}
-  --global       Operate on the machine-wide skill instead of the project's
-  --root <dir>   Project directory (default: current)
+  --agent <name>  claude (default), agents, antigravity, pi, opencode, codex, gemini, or all
+  --global        Operate on machine-wide skills instead of the project's
+  --root <dir>    Project directory (default: current)
 `);
 }

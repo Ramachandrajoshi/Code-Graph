@@ -27,6 +27,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { AGENTS, resolveAgentId } from './agents.js';
 
 /**
  * The skill directory name. Harnesses key discovery off the directory, and the
@@ -35,23 +36,79 @@ import path from 'node:path';
 export const SKILL_NAME = 'cgraph';
 
 /**
- * Where a skill lives.
+ * Skill installation targets.
  *
- * `project` is committed alongside the repo and travels with it — anyone who
- * clones gets the same guidance. `global` is the developer's own machine, for
- * a project that is not theirs to commit into. The paths follow the Agent
- * Skills convention harnesses scan: `.claude/skills/<name>/SKILL.md` and
- * `~/.claude/skills/<name>/SKILL.md`.
+ * `claude` writes to `.claude/skills/<name>/SKILL.md` (and `~/.claude/skills/`).
+ * `agents` writes to `.agents/skills/<name>/SKILL.md` (and `~/.agents/skills/`),
+ * the open Agent Skills discovery location read by Antigravity, Pi, opencode,
+ * Codex, and Gemini CLI.
  */
-export const SCOPES = {
-  project: { label: 'project', dir: (root) => path.join(root, '.claude', 'skills', SKILL_NAME) },
-  global: { label: 'global', dir: () => path.join(os.homedir(), '.claude', 'skills', SKILL_NAME) },
+export const TARGETS = {
+  claude: {
+    label: 'Claude Code',
+    projectDir: (root) => path.join(root, '.claude', 'skills', SKILL_NAME),
+    globalDir: () => path.join(os.homedir(), '.claude', 'skills', SKILL_NAME),
+  },
+  agents: {
+    label: 'Agent Skills (Antigravity, Pi, opencode, Codex, Gemini)',
+    projectDir: (root) => path.join(root, '.agents', 'skills', SKILL_NAME),
+    globalDir: () => path.join(os.homedir(), '.agents', 'skills', SKILL_NAME),
+  },
 };
 
-export function skillFile(root, scope = 'project') {
-  const spec = SCOPES[scope];
-  if (!spec) throw new Error(`Unknown scope '${scope}'. Use: ${Object.keys(SCOPES).join(', ')}`);
-  return path.join(spec.dir(root), 'SKILL.md');
+export const TARGET_IDS = Object.keys(TARGETS);
+
+/**
+ * Where a skill lives (default `claude` target, preserved for backwards compatibility).
+ */
+export const SCOPES = {
+  project: { label: 'project', dir: (root) => TARGETS.claude.projectDir(root) },
+  global: { label: 'global', dir: () => TARGETS.claude.globalDir() },
+};
+
+/**
+ * Resolve a `--agent` / `--target` spec into one or more skill target ids.
+ * Accepts canonical target ids (`claude`, `agents`), any known agent id or alias
+ * (`antigravity`, `agy`, `pi`, `opencode`, `codex`, `gemini`, `claude-code`, …),
+ * or `all`.
+ */
+export function resolveSkillTargets(spec) {
+  if (!spec) return ['claude'];
+  if (spec === 'all') return [...TARGET_IDS];
+
+  const requested = String(spec).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  const targets = [];
+  const unknown = [];
+
+  for (const raw of requested) {
+    if (TARGETS[raw]) {
+      targets.push(raw);
+      continue;
+    }
+    const agentId = resolveAgentId(raw);
+    if (agentId) {
+      targets.push(AGENTS[agentId].skillTarget ?? 'claude');
+      continue;
+    }
+    unknown.push(raw);
+  }
+
+  if (unknown.length) {
+    throw new Error(
+      `Unknown skill target${unknown.length > 1 ? 's' : ''}: ${unknown.join(', ')}\n` +
+      `Known: ${TARGET_IDS.join(', ')}, any agent id (antigravity, pi, opencode, claude, codex, gemini, …), or 'all'.`
+    );
+  }
+
+  return [...new Set(targets)];
+}
+
+export function skillFile(root, scope = 'project', target = 'claude') {
+  if (!SCOPES[scope]) throw new Error(`Unknown scope '${scope}'. Use: ${Object.keys(SCOPES).join(', ')}`);
+  const targetSpec = TARGETS[target];
+  if (!targetSpec) throw new Error(`Unknown target '${target}'. Use: ${TARGET_IDS.join(', ')}`);
+  const dir = scope === 'global' ? targetSpec.globalDir() : targetSpec.projectDir(root);
+  return path.join(dir, 'SKILL.md');
 }
 
 /**
@@ -134,8 +191,8 @@ query that matches no symbol is tried as literal text before it gives up.
  * so a differing file is refreshed (not skipped) — the whole point of
  * re-running is to pick up an updated skill.
  */
-export function installSkill(root, { scope = 'project' } = {}) {
-  const file = skillFile(root, scope);
+export function installSkill(root, { scope = 'project', target = 'claude' } = {}) {
+  const file = skillFile(root, scope, target);
   const rel = relativeForDisplay(file, root);
   const content = skillContent();
 
@@ -153,7 +210,7 @@ export function installSkill(root, { scope = 'project' } = {}) {
     status = 'created';
   }
 
-  return { file: rel, scope, status };
+  return { file: rel, scope, target, status };
 }
 
 /**
@@ -163,15 +220,15 @@ export function installSkill(root, { scope = 'project' } = {}) {
  * frontmatter. A file the developer wrote by hand at the same path is left for
  * them to delete, the same way an unparseable config is left alone elsewhere.
  */
-export function uninstallSkill(root, { scope = 'project' } = {}) {
-  const file = skillFile(root, scope);
+export function uninstallSkill(root, { scope = 'project', target = 'claude' } = {}) {
+  const file = skillFile(root, scope, target);
   const rel = relativeForDisplay(file, root);
 
-  if (!fs.existsSync(file)) return { file: rel, scope, status: 'absent' };
+  if (!fs.existsSync(file)) return { file: rel, scope, target, status: 'absent' };
 
   const text = fs.readFileSync(file, 'utf8');
   if (!/^name:\s*cgraph\s*$/m.test(text)) {
-    return { file: rel, scope, status: 'foreign' };
+    return { file: rel, scope, target, status: 'foreign' };
   }
 
   fs.rmSync(file);
@@ -182,22 +239,33 @@ export function uninstallSkill(root, { scope = 'project' } = {}) {
     if (fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
   } catch { /* not ours to manage */ }
 
-  return { file: rel, scope, status: 'removed' };
+  return { file: rel, scope, target, status: 'removed' };
 }
 
 /**
- * Report installed skills across scopes.
+ * Report installed skills across scopes (for one target, or all targets when `targets` is passed).
  */
-export function skillStatus(root) {
-  return Object.keys(SCOPES).map((scope) => {
-    const file = skillFile(root, scope);
-    const rel = relativeForDisplay(file, root);
-    if (!fs.existsSync(file)) return { file: rel, scope, status: 'absent' };
+export function skillStatus(root, { target = 'claude', targets = null } = {}) {
+  const list = targets ?? [target];
+  const rows = [];
+  for (const t of list) {
+    for (const scope of Object.keys(SCOPES)) {
+      const file = skillFile(root, scope, t);
+      const rel = relativeForDisplay(file, root);
+      if (!fs.existsSync(file)) {
+        rows.push({ file: rel, scope, target: t, status: 'absent' });
+        continue;
+      }
 
-    const text = fs.readFileSync(file, 'utf8');
-    if (!/^name:\s*cgraph\s*$/m.test(text)) return { file: rel, scope, status: 'foreign' };
-    return { file: rel, scope, status: text === skillContent() ? 'current' : 'stale' };
-  });
+      const text = fs.readFileSync(file, 'utf8');
+      if (!/^name:\s*cgraph\s*$/m.test(text)) {
+        rows.push({ file: rel, scope, target: t, status: 'foreign' });
+        continue;
+      }
+      rows.push({ file: rel, scope, target: t, status: text === skillContent() ? 'current' : 'stale' });
+    }
+  }
+  return rows;
 }
 
 function relativeForDisplay(abs, root) {

@@ -551,3 +551,110 @@ test('init --help documents every agent', opts, () => {
   assert.match(output, /--agent/);
   assert.match(output, /--no-instructions/);
 });
+
+// ---------------------------------------------------------------- Antigravity, Pi, Codex, Gemini
+
+test('agent aliases resolve to canonical ids and deduplicate', () => {
+  const root = makeRepo();
+  try {
+    assert.deepEqual(selectAgents(root, 'claude-code,claude,agy,gemini-cli,vscode'), {
+      ids: ['claude', 'antigravity', 'gemini', 'copilot'],
+      explicit: true,
+    });
+  } finally { cleanup(root); }
+});
+
+test('Antigravity writes a workspace plugin bundle and autodetects .agents/', opts, () => {
+  // Antigravity loads workspace MCP servers from `.agents/plugins/<name>/mcp_config.json`
+  // accompanied by a `plugin.json` manifest; missing plugin.json prevents discovery.
+  const empty = makeRepo();
+  try {
+    assert.equal(registerMcp(empty, 'antigravity', { explicit: false }).status, 'skipped');
+    assert.ok(!fs.existsSync(path.join(empty, '.agents')), 'no .agents litter on autodetect');
+
+    init(empty, ['--agent', 'antigravity']);
+    assert.deepEqual(readJson(empty, '.agents/plugins/cgraph/plugin.json'), { name: 'cgraph' });
+    assert.ok(readJson(empty, '.agents/plugins/cgraph/mcp_config.json').mcpServers.cgraph);
+    assert.match(read(empty, 'AGENTS.md'), /cgraph:start/);
+    assert.ok(fs.existsSync(path.join(empty, '.agents/skills/cgraph/SKILL.md')));
+    assert.ok(!fs.existsSync(path.join(empty, '.claude')), 'claude dir not created for antigravity-only init');
+  } finally { cleanup(empty); }
+
+  const detected = makeRepo({ '.agents/rules.md': '# rules\n' });
+  try {
+    assert.ok(selectAgents(detected, undefined).ids.includes('antigravity'));
+    assert.equal(registerMcp(detected, 'antigravity', { explicit: false }).status, 'created');
+    assert.ok(fs.existsSync(path.join(detected, '.agents/plugins/cgraph/plugin.json')));
+  } finally { cleanup(detected); }
+});
+
+test('Pi registers .pi/mcp.json, AGENTS.md, and .agents/skills/', opts, () => {
+  // Pi reads project MCP servers from `.pi/mcp.json` under `mcpServers` and discovers
+  // skills from `.agents/skills/` (the open Agent Skills standard).
+  const root = makeRepo();
+  try {
+    assert.equal(registerMcp(root, 'pi', { explicit: false }).status, 'skipped');
+    init(root, ['--agent', 'pi']);
+    const entry = readJson(root, '.pi/mcp.json').mcpServers.cgraph;
+    assert.ok(entry?.command && Array.isArray(entry?.args));
+    assert.match(read(root, 'AGENTS.md'), /cgraph:start/);
+    assert.ok(fs.existsSync(path.join(root, '.agents/skills/cgraph/SKILL.md')));
+    assert.ok(!fs.existsSync(path.join(root, '.claude')));
+  } finally { cleanup(root); }
+
+  const detected = makeRepo({ '.pi/settings.json': '{}' });
+  try {
+    assert.ok(selectAgents(detected, undefined).ids.includes('pi'));
+  } finally { cleanup(detected); }
+});
+
+test('Codex writes [mcp_servers.cgraph] in .codex/config.toml safely and idempotently', () => {
+  // Codex uses TOML; appending must preserve existing comments and tables, never
+  // overwrite a custom section, and repair a stock entry when cgraph is not on PATH.
+  const root = makeRepo({
+    '.codex/config.toml': '# user config\nmodel = "o3"\n\n[mcp_servers.other]\ncommand = "other"\n',
+  });
+  try {
+    const first = registerMcp(root, 'codex', { launch: ['cgraph'] });
+    assert.equal(first.status, 'created');
+    const text = read(root, '.codex/config.toml');
+    assert.match(text, /# user config/);
+    assert.match(text, /\[mcp_servers\.other\]/);
+    assert.match(text, /\[mcp_servers\.cgraph\]/);
+    assert.match(text, /command = "cgraph"/);
+
+    // Re-running with cgraph on PATH leaves it alone.
+    assert.equal(registerMcp(root, 'codex', { launch: ['cgraph'] }).status, 'exists');
+    assert.equal(read(root, '.codex/config.toml'), text);
+
+    // Stock entry is repaired when cgraph is not on PATH.
+    const repaired = registerMcp(root, 'codex', { launch: ['/usr/bin/node', '/opt/cgraph/bin/cgraph.js'] });
+    assert.equal(repaired.status, 'repaired');
+    assert.match(read(root, '.codex/config.toml'), /command = "\/usr\/bin\/node"/);
+    assert.match(read(root, '.codex/config.toml'), /\[mcp_servers\.other\]/);
+  } finally { cleanup(root); }
+
+  // Custom section is never overwritten.
+  const custom = makeRepo({
+    '.codex/config.toml': '[mcp_servers.cgraph]\ncommand = "/my/cgraph"\nargs = ["serve"]\n',
+  });
+  try {
+    assert.equal(
+      registerMcp(custom, 'codex', { launch: ['/usr/bin/node', '/opt/cgraph/bin/cgraph.js'] }).status,
+      'exists'
+    );
+    assert.match(read(custom, '.codex/config.toml'), /command = "\/my\/cgraph"/);
+  } finally { cleanup(custom); }
+});
+
+test('Gemini CLI registers .gemini/settings.json and GEMINI.md without clobbering settings', opts, () => {
+  const root = makeRepo({ '.gemini/settings.json': JSON.stringify({ theme: 'dark' }, null, 2) });
+  try {
+    init(root, ['--agent', 'gemini']);
+    const json = readJson(root, '.gemini/settings.json');
+    assert.equal(json.theme, 'dark', 'existing settings must survive');
+    assert.ok(json.mcpServers.cgraph);
+    assert.match(read(root, 'GEMINI.md'), /cgraph:start/);
+    assert.ok(fs.existsSync(path.join(root, '.agents/skills/cgraph/SKILL.md')));
+  } finally { cleanup(root); }
+});

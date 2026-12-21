@@ -149,9 +149,9 @@ direct:
 ## Connecting your agent
 
 ```bash
-cgraph init                          # detect what this project uses
-cgraph init --agent claude           # or name them
-cgraph init --agent copilot,opencode
+cgraph init                                  # detect what this project uses
+cgraph init --agent claude                   # or name them (alias: claude-code)
+cgraph init --agent antigravity,pi,opencode  # Antigravity (alias: agy), Pi, opencode
 cgraph init --agent all
 ```
 
@@ -160,17 +160,23 @@ block is written telling the agent to prefer these tools over grep. **Both
 matter.** An agent with the tools available but no guidance keeps reaching for
 grep, because that is what its training says to do.
 
-| Agent | MCP config | Key | Instructions |
-|---|---|---|---|
-| Claude Code | `.mcp.json` | `mcpServers` | `CLAUDE.md` |
-| GitHub Copilot | `.vscode/mcp.json` | `servers` | `.github/copilot-instructions.md` |
-| opencode | `opencode.json` | `mcp` | `AGENTS.md` |
-| Cursor | `.cursor/mcp.json` | `mcpServers` | `AGENTS.md` |
-| Windsurf | `.windsurf/mcp.json` | `mcpServers` | `AGENTS.md` |
+| Agent | `--agent` id | MCP config | Key / Format | Instructions |
+|---|---|---|---|---|
+| Claude Code | `claude` (`claude-code`) | `.mcp.json` | `mcpServers` | `CLAUDE.md` |
+| Antigravity | `antigravity` (`agy`) | `.agents/plugins/cgraph/mcp_config.json` (+ `plugin.json`) | `mcpServers` | `AGENTS.md` |
+| Pi | `pi` | `.pi/mcp.json` | `mcpServers` | `AGENTS.md` |
+| opencode | `opencode` | `opencode.json` | `mcp` (array + `type: "local"`) | `AGENTS.md` |
+| Codex | `codex` | `.codex/config.toml` | `[mcp_servers.cgraph]` (TOML) | `AGENTS.md` |
+| Gemini CLI | `gemini` (`gemini-cli`) | `.gemini/settings.json` | `mcpServers` | `GEMINI.md` |
+| GitHub Copilot | `copilot` (`vscode`) | `.vscode/mcp.json` | `servers` | `.github/copilot-instructions.md` |
+| Cursor | `cursor` | `.cursor/mcp.json` | `mcpServers` | `AGENTS.md` |
+| Windsurf | `windsurf` | `.windsurf/mcp.json` | `mcpServers` | `AGENTS.md` |
 
 These formats genuinely differ, and getting one wrong fails silently — VS Code
-uses `servers` rather than `mcpServers`, and opencode takes a single `command`
-array instead of `command` + `args`. `init` writes the right shape for each.
+uses `servers` rather than `mcpServers`, opencode takes a single `command`
+array instead of `command` + `args`, Antigravity discovers workspace MCP servers
+through a `.agents/plugins/cgraph/` plugin bundle, and Codex uses TOML. `init`
+writes the right shape for each.
 
 **Without `--agent`**, only agents the project shows evidence of are wired up,
 plus Claude Code (`.mcp.json` is the portable default several tools read).
@@ -187,7 +193,8 @@ Restart your agent afterwards to pick up the server.
 | MCP config (table above) | one server entry named `cgraph` | launch command chosen to actually start — see below |
 | Instruction file (table above) | a short block between `<!-- cgraph:start -->` markers | your own content is preserved |
 | `.claude/settings.json` | approves the `cgraph` server and its `map` / `find` tools | Claude Code only; nothing else is approved |
-| `.claude/skills/cgraph/SKILL.md` | the Agent Skill | see below |
+| `.claude/skills/cgraph/SKILL.md` | the Agent Skill (Claude Code) | see below |
+| `.agents/skills/cgraph/SKILL.md` | the Agent Skill (Antigravity, Pi, opencode, Codex, Gemini) | written when those agents are selected |
 
 A customised MCP entry is never overwritten, files that aren't valid JSON are
 left untouched, and re-running updates the instruction block in place rather
@@ -215,20 +222,23 @@ cgraph init --no-skill          # skip the Agent Skill below
 
 ### As an Agent Skill
 
-`init` also writes a `SKILL.md` into `.claude/skills/cgraph/`. A Skill is the
-lightest integration there is: the harness discovers it on its own, with **no
-MCP config, no restart, and no permission prompt** — and it teaches the agent to
-drive the `cgraph` CLI, so it works even when no MCP server is connected.
+`init` also writes a `SKILL.md` into `.claude/skills/cgraph/` (for Claude Code)
+and `.agents/skills/cgraph/` (the open Agent Skills path discovered by
+Antigravity, Pi, opencode, Codex, and Gemini CLI). A Skill is the lightest
+integration there is: the harness discovers it on its own, with **no MCP config,
+no restart, and no permission prompt** — and it teaches the agent to drive the
+`cgraph` CLI, so it works even when no MCP server is connected.
 
 Skills use progressive disclosure, the same token discipline as the MCP tool
 schemas: a one-line description sits in context every turn, and the full
 guidance loads only when a task matches it.
 
 ```bash
-cgraph skill install             # add SKILL.md to this project
-cgraph skill install --global    # add it to your machine, not the repo
-cgraph skill status              # where the skill is installed
-cgraph skill uninstall           # remove it
+cgraph skill install                         # add SKILL.md to .claude/skills/
+cgraph skill install --agent antigravity     # add to .agents/skills/ (Antigravity, Pi, opencode, Codex, Gemini)
+cgraph skill install --agent all --global    # install machine-wide for every harness
+cgraph skill status                          # where the skill is installed
+cgraph skill uninstall [--agent <name>]      # remove it
 ```
 
 This is additive to MCP, not a replacement: MCP tools are richer, the Skill is

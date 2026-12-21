@@ -22,7 +22,7 @@ import { PackRegistry } from '../../packs/registry.js';
 import { detectSubprojectTechnologies } from '../../packs/technologies.js';
 import {
   AGENTS, AGENT_IDS, selectAgents, registerMcp, writeInstructions, instructionFilesFor,
-  writeClaudeSettings, launchCommand,
+  skillTargetsFor, writeClaudeSettings, launchCommand,
 } from '../../agents.js';
 import { installSkill } from '../../skills.js';
 import { out, color, Progress, toks, duration, count, phaseSummary } from '../ui.js';
@@ -130,8 +130,12 @@ export async function run(args) {
 
   // The Skill is installed independently of MCP. It teaches the agent to drive
   // the CLI, so it works even when no MCP server was registered — and unlike
-  // MCP it needs no restart and no permission pre-approval.
-  const skillResult = wantSkill ? installSkill(root) : null;
+  // MCP it needs no restart and no permission pre-approval. Install into each
+  // connected harness's skill directory (`.claude/skills/` and/or `.agents/skills/`).
+  const skillTargets = connected.length ? skillTargetsFor(connected) : ['claude'];
+  const skillResults = wantSkill
+    ? skillTargets.map((target) => installSkill(root, { target }))
+    : [];
 
   // 4. Report ----------------------------------------------------------------
   out('');
@@ -174,7 +178,7 @@ export async function run(args) {
     out(`  ${tag}   ${settingsResult.file}${note ? color.dim(note) : ''}  ${color.dim('pre-approved so subagents don\'t need a human to allow it')}`);
   }
 
-  if (skillResult) {
+  for (const skillResult of skillResults) {
     const tag = {
       created: color.green('created'),
       updated: color.green('updated'),
@@ -225,22 +229,22 @@ function ensureGitignore(root) {
 function help() {
   const rows = AGENT_IDS.map((id) => {
     const a = AGENTS[id];
-    return `  ${id.padEnd(10)} ${a.mcp.file.padEnd(22)} ${a.instructions}`;
+    return `  ${id.padEnd(13)} ${a.mcp.file.padEnd(40)} ${a.instructions}`;
   }).join('\n');
 
   out(`
 ${color.bold('cgraph init')} — index this project and connect it to your agent
 
-  cgraph init                     Index, register MCP, write agent instructions
-  cgraph init --agent claude      Only Claude Code
-  cgraph init --agent copilot,opencode
-  cgraph init --agent all         Every agent below
-  cgraph init --no-mcp            Index only; touch no agent files
-  cgraph init --no-instructions   Register MCP but write no instruction files
-  cgraph init --no-skill          Skip the Agent Skill
+  cgraph init                                 Index, register MCP, write agent instructions
+  cgraph init --agent claude                  Only Claude Code (alias: claude-code)
+  cgraph init --agent antigravity,pi,opencode Name specific agents (alias: agy)
+  cgraph init --agent all                     Every agent below
+  cgraph init --no-mcp                        Index only; touch no agent files
+  cgraph init --no-instructions               Register MCP but write no instruction files
+  cgraph init --no-skill                      Skip the Agent Skill
 
 ${color.bold('AGENTS')}
-  ${color.dim('id         mcp config             instructions')}
+  ${color.dim('id            mcp config                               instructions')}
 ${rows}
 
   With no --agent, cgraph registers whichever agents this project shows
@@ -249,7 +253,8 @@ ${rows}
 
 ${color.bold('WHAT IT WRITES')}
   .cgraph/                 index + config      (added to .gitignore)
-  .claude/skills/cgraph/   SKILL.md, the no-config integration for Claude Code
+  .claude/skills/cgraph/   SKILL.md for Claude Code
+  .agents/skills/cgraph/   SKILL.md for Antigravity, Pi, opencode, Codex, Gemini
   <mcp config>             one server entry named "cgraph"
   <instructions>           a block between <!-- cgraph:start --> markers
 

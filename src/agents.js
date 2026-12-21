@@ -34,7 +34,60 @@ export const AGENTS = {
     label: 'Claude Code',
     mcp: { file: '.mcp.json', key: 'mcpServers', shape: 'command-args', createIfMissing: true },
     instructions: 'CLAUDE.md',
+    skillTarget: 'claude',
     detect: (root) => exists(root, '.claude') || exists(root, 'CLAUDE.md') || exists(root, '.mcp.json'),
+  },
+
+  antigravity: {
+    label: 'Antigravity',
+    // Antigravity loads workspace MCP servers from plugins under `.agents/plugins/<name>/`
+    // alongside a `plugin.json` manifest. Writing both makes the plugin auto-discover
+    // with zero manual config.
+    mcp: {
+      file: '.agents/plugins/cgraph/mcp_config.json',
+      key: 'mcpServers',
+      shape: 'command-args',
+      detectDirs: ['.agents', '.agent'],
+      pluginManifest: '.agents/plugins/cgraph/plugin.json',
+    },
+    instructions: 'AGENTS.md',
+    skillTarget: 'agents',
+    detect: (root) => exists(root, '.agents') || exists(root, '.agent'),
+  },
+
+  pi: {
+    label: 'Pi',
+    // Pi reads project MCP servers from `.pi/mcp.json` (after project trust) and
+    // discovers instructions from AGENTS.md and skills from `.agents/skills/`.
+    mcp: { file: '.pi/mcp.json', key: 'mcpServers', shape: 'command-args' },
+    instructions: 'AGENTS.md',
+    skillTarget: 'agents',
+    detect: (root) => exists(root, '.pi'),
+  },
+
+  opencode: {
+    label: 'opencode',
+    mcp: { file: 'opencode.json', key: 'mcp', shape: 'opencode' },
+    instructions: 'AGENTS.md',
+    skillTarget: 'agents',
+    detect: (root) => exists(root, 'opencode.json') || exists(root, 'opencode.jsonc') || exists(root, '.opencode'),
+  },
+
+  codex: {
+    label: 'Codex',
+    // Codex uses TOML in `.codex/config.toml` under `[mcp_servers.<name>]`.
+    mcp: { file: '.codex/config.toml', key: 'mcp_servers', shape: 'toml' },
+    instructions: 'AGENTS.md',
+    skillTarget: 'agents',
+    detect: (root) => exists(root, '.codex'),
+  },
+
+  gemini: {
+    label: 'Gemini CLI',
+    mcp: { file: '.gemini/settings.json', key: 'mcpServers', shape: 'command-args' },
+    instructions: 'GEMINI.md',
+    skillTarget: 'agents',
+    detect: (root) => exists(root, '.gemini'),
   },
 
   copilot: {
@@ -43,20 +96,15 @@ export const AGENTS = {
     // registers nothing.
     mcp: { file: '.vscode/mcp.json', key: 'servers', shape: 'command-args' },
     instructions: '.github/copilot-instructions.md',
+    skillTarget: 'claude',
     detect: (root) => exists(root, '.vscode') || exists(root, '.github'),
-  },
-
-  opencode: {
-    label: 'opencode',
-    mcp: { file: 'opencode.json', key: 'mcp', shape: 'opencode' },
-    instructions: 'AGENTS.md',
-    detect: (root) => exists(root, 'opencode.json') || exists(root, 'opencode.jsonc') || exists(root, '.opencode'),
   },
 
   cursor: {
     label: 'Cursor',
     mcp: { file: '.cursor/mcp.json', key: 'mcpServers', shape: 'command-args' },
     instructions: 'AGENTS.md',
+    skillTarget: 'claude',
     detect: (root) => exists(root, '.cursor'),
   },
 
@@ -64,11 +112,27 @@ export const AGENTS = {
     label: 'Windsurf',
     mcp: { file: '.windsurf/mcp.json', key: 'mcpServers', shape: 'command-args' },
     instructions: 'AGENTS.md',
+    skillTarget: 'claude',
     detect: (root) => exists(root, '.windsurf'),
   },
 };
 
 export const AGENT_IDS = Object.keys(AGENTS);
+
+/** Friendly aliases users naturally type on `--agent`. */
+export const AGENT_ALIASES = {
+  'claude-code': 'claude',
+  agy: 'antigravity',
+  'gemini-cli': 'gemini',
+  vscode: 'copilot',
+};
+
+/** Resolve an agent id or alias to its canonical id, or null if unknown. */
+export function resolveAgentId(raw) {
+  const key = String(raw ?? '').trim().toLowerCase();
+  const id = AGENT_ALIASES[key] ?? key;
+  return AGENTS[id] ? id : null;
+}
 
 function exists(root, rel) {
   return fs.existsSync(path.join(root, rel));
@@ -92,14 +156,15 @@ export function selectAgents(root, spec) {
 
   if (spec) {
     const requested = String(spec).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
-    const unknown = requested.filter((id) => !AGENTS[id]);
+    const unknown = requested.filter((id) => !resolveAgentId(id));
     if (unknown.length) {
       throw new Error(
         `Unknown agent${unknown.length > 1 ? 's' : ''}: ${unknown.join(', ')}\n` +
         `Known: ${AGENT_IDS.join(', ')}, or 'all' / 'none'.`
       );
     }
-    return { ids: requested, explicit: true };
+    const ids = [...new Set(requested.map((id) => resolveAgentId(id)))];
+    return { ids, explicit: true };
   }
 
   const detected = AGENT_IDS.filter((id) => AGENTS[id].detect(root));
@@ -126,9 +191,14 @@ export function registerMcp(root, agentId, { serverName = 'cgraph', explicit = f
   // When guessing, only write into a directory the project already has —
   // creating `.cursor/` in a repo nobody opens in Cursor is litter. When the
   // user named the agent, create whatever it needs.
-  const mayCreate = explicit || spec.createIfMissing || fs.existsSync(dir);
+  const hasDetectDir = spec.detectDirs?.some((d) => exists(root, d)) ?? false;
+  const mayCreate = explicit || spec.createIfMissing || fs.existsSync(dir) || hasDetectDir;
   if (!fs.existsSync(file) && !mayCreate) {
     return { file: spec.file, label: agent.label, status: 'skipped' };
+  }
+
+  if (spec.shape === 'toml') {
+    return registerTomlMcp(root, agent, file, dir, serverName, launch);
   }
 
   let json = {};
@@ -150,7 +220,10 @@ export function registerMcp(root, agentId, { serverName = 'cgraph', explicit = f
     // command cannot be launched from here: leaving it means the agent reports
     // "connection closed" on every start and nobody learns why.
     const repairable = isStockEntry(existing) && launch[0] !== 'cgraph';
-    if (!repairable) return { file: spec.file, label: agent.label, status: 'exists' };
+    if (!repairable) {
+      ensurePluginManifest(root, spec.pluginManifest, serverName);
+      return { file: spec.file, label: agent.label, status: 'exists' };
+    }
     status = 'repaired';
   }
 
@@ -158,7 +231,73 @@ export function registerMcp(root, agentId, { serverName = 'cgraph', explicit = f
 
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(file, JSON.stringify(json, null, 2) + '\n');
+  ensurePluginManifest(root, spec.pluginManifest, serverName);
   return { file: spec.file, label: agent.label, status };
+}
+
+/** Write a minimal plugin manifest alongside a plugin-packaged MCP config if absent. */
+function ensurePluginManifest(root, relPath, name) {
+  if (!relPath) return;
+  const abs = path.join(root, relPath);
+  if (fs.existsSync(abs)) return;
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.writeFileSync(abs, JSON.stringify({ name }, null, 2) + '\n');
+}
+
+/**
+ * Register a stdio MCP server in a TOML config (`.codex/config.toml`).
+ *
+ * Appends a `[mcp_servers.<name>]` table without touching existing comments,
+ * formatting, or unrelated sections. Repairs a stock `command = "cgraph"`
+ * section only when `cgraph` cannot be launched by name; custom sections are
+ * left alone.
+ */
+function registerTomlMcp(root, agent, file, dir, serverName, launch) {
+  const spec = agent.mcp;
+  const argv = [...launch, 'serve', '--root', root.replace(/\\/g, '/')];
+  const block = [
+    `[${spec.key}.${serverName}]`,
+    `command = ${JSON.stringify(argv[0])}`,
+    `args = [${argv.slice(1).map((a) => JSON.stringify(a)).join(', ')}]`,
+  ].join('\n');
+
+  const escapedKey = spec.key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escapedName = serverName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const headerRe = new RegExp(
+    `^[ \\t]*\\[${escapedKey}\\.(?:"${escapedName}"|'${escapedName}'|${escapedName})\\][ \\t]*(?:#.*)?$`,
+    'm'
+  );
+
+  if (fs.existsSync(file)) {
+    const text = fs.readFileSync(file, 'utf8');
+    const match = headerRe.exec(text);
+    if (match) {
+      const sectionStart = match.index;
+      const afterHeader = sectionStart + match[0].length;
+      const nextTable = /\r?\n[ \t]*\[/.exec(text.slice(afterHeader));
+      const sectionEnd = nextTable ? afterHeader + nextTable.index : text.length;
+      const section = text.slice(sectionStart, sectionEnd);
+
+      const isStock =
+        /^[ \t]*command[ \t]*=[ \t]*["']cgraph["'][ \t]*(?:#.*)?$/m.test(section) &&
+        /^[ \t]*args[ \t]*=[ \t]*\[[ \t]*["']serve["']/m.test(section);
+      if (!isStock || launch[0] === 'cgraph') {
+        return { file: spec.file, label: agent.label, status: 'exists' };
+      }
+
+      const updated = text.slice(0, sectionStart) + block + text.slice(sectionEnd);
+      fs.writeFileSync(file, updated);
+      return { file: spec.file, label: agent.label, status: 'repaired' };
+    }
+
+    const sep = text.length === 0 ? '' : text.endsWith('\n\n') ? '' : text.endsWith('\n') ? '\n' : '\n\n';
+    fs.writeFileSync(file, text + sep + block + '\n');
+    return { file: spec.file, label: agent.label, status: 'created' };
+  }
+
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(file, block + '\n');
+  return { file: spec.file, label: agent.label, status: 'created' };
 }
 
 /** True for the exact entry older versions generated: a bare `cgraph serve`. */
@@ -375,6 +514,11 @@ export function writeInstructions(root, relFile) {
 /** Instruction files for a set of agents, deduplicated (several share AGENTS.md). */
 export function instructionFilesFor(agentIds) {
   return [...new Set(agentIds.map((id) => AGENTS[id].instructions).filter(Boolean))];
+}
+
+/** Skill targets for a set of agents, deduplicated (`claude` vs cross-agent `agents`). */
+export function skillTargetsFor(agentIds) {
+  return [...new Set(agentIds.map((id) => AGENTS[id]?.skillTarget ?? 'claude'))];
 }
 
 /** tsconfig-style tolerance: agent configs are hand-edited and often have comments. */

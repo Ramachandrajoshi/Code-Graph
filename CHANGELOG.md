@@ -6,6 +6,55 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Agents & Skills
+- **First-class installation for Antigravity, Pi, Codex, and Gemini CLI**
+  alongside Claude Code, opencode, GitHub Copilot, Cursor, and Windsurf:
+  - `cgraph init --agent antigravity` (alias `agy`) writes a workspace plugin
+    bundle at `.agents/plugins/cgraph/{plugin.json,mcp_config.json}`, updates
+    `AGENTS.md`, and installs `.agents/skills/cgraph/SKILL.md`.
+  - `cgraph init --agent pi` registers `.pi/mcp.json`, updates `AGENTS.md`, and
+    installs `.agents/skills/cgraph/SKILL.md`.
+  - `cgraph init --agent codex` appends `[mcp_servers.cgraph]` to
+    `.codex/config.toml` without disturbing existing comments or tables,
+    updates `AGENTS.md`, and installs `.agents/skills/cgraph/SKILL.md`.
+  - `cgraph init --agent gemini` (alias `gemini-cli`) registers
+    `.gemini/settings.json`, updates `GEMINI.md`, and installs
+    `.agents/skills/cgraph/SKILL.md`.
+  - Friendly `--agent` aliases: `claude-code`, `agy`, `gemini-cli`, `vscode`.
+- **Cross-harness Agent Skills (`cgraph skill`).** `cgraph skill install` now
+  accepts `--agent <name|agents|all>` (project or `--global`) so `SKILL.md` can
+  be installed to `.agents/skills/cgraph/` / `~/.agents/skills/cgraph/` (the
+  open Agent Skills standard read by Antigravity, Pi, opencode, Codex, and
+  Gemini CLI) as well as `.claude/skills/cgraph/` / `~/.claude/skills/cgraph/`.
+
+### Resolution
+- **Origin-tracking resolution graph.** Tracks local bindings, destructuring,
+  dynamic `await import(...)`, `new Class().method()`, class instance fields,
+  return origins, and consensus-only call-site argument propagation so
+  cross-file member calls resolve as `EXACT` instead of guessing by name.
+- **Library results no longer inherit the library's name.** A call on the result
+  of `fs.readFileSync(...)`, `db.prepare(...)`, or `execFileSync(...)` was labelled
+  with the external that produced it — `text.replace()` pointed at `node:fs`,
+  `rows.map()` at `node:sqlite` — hiding the real Array/String edge. Those results
+  are now tracked as *derived* values: value-method names (`map`, `slice`,
+  `replace`, `trim`, ...) resolve to the builtin, while genuine handle calls
+  (`stmt.get()`, `hash.digest()`, `worker.on()`, `child.stdin.write`) stay with the
+  library, EXACT. A function that returns two different externals (the
+  `node:sqlite`/`better-sqlite3` fallback in `openDatabase`) keeps a usable
+  handle origin instead of losing it.
+- **Builtin name-guesses are no longer silent.** When the project defines a method
+  of the same name (`Store#get` beside `Map#get`, `IgnoreStack#push` beside
+  `Array#push`), a call on a receiver that cannot be traced is labelled INFERRED
+  instead of EXACT. Receivers that are provably runtime values — `results = []`,
+  `new Map()`, `new Set()`, string literals, and chains like `x.split().map()` —
+  stay EXACT.
+- **`for..of` loop variables carry origins.** `for (const q of QUESTIONS) q.ask(ctx)`
+  now binds `q` to the array, and the call-site argument fans out to every
+  same-named sibling callback, so `ctx.store.get(...)` inside the callbacks traces
+  to `Store#get` as EXACT instead of falling back to a builtin `get` guess.
+  `for..in` is deliberately not bound: there the variable holds a key.
+- **Hierarchy, search, and MCP/CLI fixes.** Improved nested symbol parent
+  resolution, body search matching, and MCP/CLI edge cases.
 
 ## [0.8.0] — 2026-11-10
 ### Search

@@ -19,7 +19,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import {
-  SKILL_NAME, SCOPES, skillFile, skillContent,
+  SKILL_NAME, SCOPES, TARGETS, skillFile, skillContent, resolveSkillTargets,
   installSkill, uninstallSkill, skillStatus,
 } from '../src/skills.js';
 
@@ -158,5 +158,34 @@ test('status reports absent, current, stale, and foreign correctly', () => {
 
     fs.writeFileSync(skillFile(root), '# not ours\n');
     assert.equal(skillStatus(root).find((r) => r.scope === 'project').status, 'foreign');
+  } finally { cleanup(root); }
+});
+
+// ---------------------------------------------------------------- cross-agent targets
+
+test('resolveSkillTargets maps agent names to the right skill directory', () => {
+  // Antigravity, Pi, opencode, Codex, and Gemini CLI all discover `.agents/skills/`.
+  assert.deepEqual(resolveSkillTargets(undefined), ['claude']);
+  assert.deepEqual(resolveSkillTargets('claude-code'), ['claude']);
+  assert.deepEqual(resolveSkillTargets('antigravity'), ['agents']);
+  assert.deepEqual(resolveSkillTargets('agy,pi,opencode,codex,gemini'), ['agents']);
+  assert.deepEqual(resolveSkillTargets('all'), Object.keys(TARGETS));
+  assert.throws(() => resolveSkillTargets('emacs'), /Unknown skill target/);
+});
+
+test('agents target installs, updates, and uninstalls under .agents/skills/cgraph/', () => {
+  const root = makeRoot();
+  try {
+    const r = installSkill(root, { target: 'agents' });
+    assert.equal(r.status, 'created');
+    assert.equal(r.file, '.agents/skills/cgraph/SKILL.md');
+    assert.equal(read(root, '.agents/skills/cgraph/SKILL.md'), skillContent());
+
+    const globalPath = skillFile(root, 'global', 'agents');
+    assert.ok(globalPath.startsWith(os.homedir()));
+    assert.ok(globalPath.endsWith(path.join('.agents', 'skills', SKILL_NAME, 'SKILL.md')));
+
+    assert.equal(uninstallSkill(root, { target: 'agents' }).status, 'removed');
+    assert.ok(!fs.existsSync(skillFile(root, 'project', 'agents')));
   } finally { cleanup(root); }
 });

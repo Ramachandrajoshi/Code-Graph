@@ -29,7 +29,7 @@ repository:
 
 | Question | Response |
 |---|---:|
-| Outline of a 123-line file | ~110 tokens (the file itself is ~1.4k) |
+| Outline of a 176-line file | ~157 tokens (the file itself is ~2.2k) |
 | Locate a symbol by name | ~30 tokens |
 | Read one function | ~50-200 tokens |
 | Everything affected by changing a symbol | ~100-3k tokens, depending on reach |
@@ -41,7 +41,7 @@ comparing `cgraph` (`map`/`find` output + targeted `start-end` line reads)
 against two explicit non-cgraph baselines: a disciplined agent using `grep` +
 targeted window reads (**smart**) and a typical agent using `ls`/`grep` +
 whole-file reads (**full-file**). The net row also charges the permanent MCP
-tool-schema tax (~1,231 tokens/turn for `map` + `find`) across all 14 calls:
+tool-schema tax (~1,279 tokens/turn for `map` + `find`) across all 14 calls:
 
 | Workflow | cgraph (output + line reads) | Smart no-cgraph | Full-file no-cgraph | Savings vs. smart | Savings vs. full |
 |---|---:|---:|---:|---:|---:|
@@ -53,7 +53,7 @@ tool-schema tax (~1,231 tokens/turn for `map` + `find`) across all 14 calls:
 | F. Explore callers & callees of `search()` | 536 | 4,974 | 17,181 | 89% | 97% |
 | G. Locate & read LSP upgrade logic | 638 | 6,424 | 8,830 | 90% | 93% |
 | **Subtotal (retrieval + reads only)** | **8,281** | **30,818** | **128,292** | **73%** | **94%** |
-| **Net total (+ 1,231 tok/turn MCP schema x 14 turns)** | **25,515** | **30,818** | **128,292** | **17%** | **80%** |
+| **Net total (+ 1,279 tok/turn MCP schema x 14 turns)** | **26,187** | **30,818** | **128,292** | **15%** | **80%** |
 
 Every response reports its own token count, and `--budget` caps it. Whether that
 beats your current workflow is a question about your workflow — measure it on
@@ -86,35 +86,26 @@ For air-gapped or offline environments, pre-install all grammars instead:
 npm install -g cgraph tree-sitter-wasms
 ```
 
-### Upgrading to 0.7
+### Upgrading
 
 ```bash
 npm install -g cgraph@latest
 cd your-project
-cgraph init        # repairs an MCP entry that could not start; refreshes instructions
+cgraph init        # updates index, refreshes agent instructions and Agent Skills
 ```
 
-Three things changed that you may notice:
-
-- **Project packs and embeddings need `cgraph trust`.** If this project has
-  packs in `.cgraph/packs/` or `node_modules/cgraph-pack-*`, or enables
-  embeddings in `.cgraph/config.json`, run `cgraph trust` once. Until then they
-  are skipped, with a message saying so. See [Security](#security).
-- **`enableAllProjectMcpServers` is no longer written** to
-  `.claude/settings.json`. If an earlier `init` put `true` there and you did
-  not want every server in `.mcp.json` auto-approved, delete that line.
-- **Git hooks** installed by an earlier version should be rewritten:
-  `cgraph hooks uninstall && cgraph hooks install`.
-
-The full list is in the [CHANGELOG](CHANGELOG.md).
+Re-running `cgraph init` is idempotent: customised MCP entries and your own
+rules in `CLAUDE.md` / `AGENTS.md` are preserved, while the `<!-- cgraph:start -->`
+instruction block and `SKILL.md` are refreshed in place. See the
+[CHANGELOG](CHANGELOG.md) for release notes and migration details.
 
 ## Commands
 
 ```
-cgraph map [path]        Outline a repo, directory, or file   (replaces ls, glob)
-cgraph find <query>      Ranked search: name, description, "text" (replaces grep)
-cgraph read <symbol>     Exactly one symbol or line range     (replaces read)
-cgraph graph <symbol>    Callers, callees, impact, paths      (no shell equivalent)
+cgraph map [path]        Outline a repo, directory, or file     (replaces ls, glob)
+cgraph find <query>      Ranked search: name, concept, "text"   (replaces grep)
+cgraph read <symbol>     Exactly one symbol or line range       (replaces read)
+cgraph graph <symbol>    Callers, callees, explore, impact, path (no shell equivalent)
 
 cgraph index [--force]   Build or rebuild the index
 cgraph update            Re-index only what changed
@@ -130,15 +121,19 @@ cgraph skill install     Add cgraph as a discoverable Agent Skill
 
 ```console
 $ cgraph map src/core/tokens.js
-src/core/tokens.js  L137 ~1.7k
+src/core/tokens.js  L176 ~2.2k
   15 k const CHARS_PER_TOKEN = 3.6
-  25 f function estimate(text)
-  75 f function fitToBudget(lines, budget)
- 118 C class UsageLedger
- 119 m   constructor(store)
- 129 m   record(tool, returned, source = 0)
+  34 k const NON_ASCII_TOKEN_WEIGHT = 1.0
+  47 f function estimate(text)
+  99 f function estimateFile(content)
+ 111 f function fitToBudget(lines, budget)
+ 134 f function sumTokens(lines)
+ 154 C class UsageLedger
+ 155 m   constructor(store)
+ 165 m   record(tool, returned, source = 0)
+  (+7 object-literal fields inside functions; kinds ["field"] lists them)
 
-~189 tokens  ·  file ~1.7k
+~157 tokens  ·  file ~2.2k
 ```
 
 Both numbers are measured. The difference is left for you to interpret: whether
@@ -147,24 +142,26 @@ something cgraph can observe.
 
 An outline shows structure, so object literals written inside a function —
 `mkdir(dir, { recursive: true })`, a returned `{ status: 'ok' }` — are left out
-and counted in a footer instead:
+and counted in a footer instead. `cgraph map <file> --kind field` (or
+`kinds: ["field"]` over MCP) lists them. Members of classes and of module-level
+objects are always shown.
 
-```
-  (+9 object-literal fields inside functions; kinds ["field"] lists them)
-```
-
-`cgraph map <file> --kind field` (or `kinds: ["field"]` over MCP) lists them.
-Members of classes and of module-level objects are always shown.
+Qualified member lookups (`Class.method` or `Class#method`) work directly in
+both `find` and `graph` / MCP `map`:
 
 ```console
-$ cgraph graph estimate --dir impact
-impact of changing src/core/tokens.js::estimate: 12 symbols
+$ cgraph graph Store.open --dir explore
+Store#open  src/core/store.js:61-82
 
-direct:
-  src/core/retrieve.js::readSymbol       src/core/retrieve.js:186
-  src/core/extract.js::extract           src/core/extract.js:54
-2 hops:
-  src/packs/registry.js::parseBatch      src/packs/registry.js:128
+called from (bottom-up, 20):
+  createServer  src/mcp/server.js:41-74
+  openProject  src/index.js:56-135
+  ...
+
+calls (top-down, 6):
+  openDatabase  src/core/store.js:559-586
+  Store#constructor  src/core/store.js:54-59
+  Store#_migrate  src/core/store.js:116-143
 ```
 
 ## Connecting your agent
@@ -245,14 +242,15 @@ cgraph init --no-skill          # skip the Agent Skill below
 
 `init` also writes a `SKILL.md` into `.claude/skills/cgraph/` (for Claude Code)
 and `.agents/skills/cgraph/` (the open Agent Skills path discovered by
-Antigravity, Pi, opencode, Codex, and Gemini CLI). A Skill is the lightest
-integration there is: the harness discovers it on its own, with **no MCP config,
-no restart, and no permission prompt** — and it teaches the agent to drive the
-`cgraph` CLI, so it works even when no MCP server is connected.
+Antigravity, Pi, opencode, Codex, and Gemini CLI). A Skill is discovered by the
+harness on its own, with **no restart and no permission prompt** — and teaches
+the agent an MCP-first workflow (`find`, `map`) with an automatic CLI fallback
+(`cgraph find|map|graph`) whenever MCP tools are not connected.
 
 Skills use progressive disclosure, the same token discipline as the MCP tool
-schemas: a one-line description sits in context every turn, and the full
-guidance loads only when a task matches it.
+schemas: a one-line imperative trigger description sits in context every turn,
+and the full guidance loads only when a task matches it. `allowed-tools`
+pre-approves `mcp__cgraph__map`, `mcp__cgraph__find`, and `Bash(cgraph:*)`.
 
 ```bash
 cgraph skill install                         # add SKILL.md to .claude/skills/
@@ -262,8 +260,8 @@ cgraph skill status                          # where the skill is installed
 cgraph skill uninstall [--agent <name>]      # remove it
 ```
 
-This is additive to MCP, not a replacement: MCP tools are richer, the Skill is
-the path with nothing to connect.
+This complements MCP: when MCP is connected the Skill reinforces accurate
+MCP calls; when MCP is absent it keeps the agent productive via the CLI.
 
 ### Manual setup
 
@@ -360,9 +358,9 @@ confidently costs an agent far more than an honest "this is a guess".
 $ cgraph doctor
   resolution quality
   language      files   exact  inferred   unres  quality
-  javascript       53    2200       555      55  78% proven
+  javascript       99   10375       408       3  96% proven
 
-  imports resolved: 100% (0 of 306 unresolved)
+  imports resolved: 100% (0 of 708 unresolved)
 ```
 
 Truncation is always announced. A silently shortened answer reads as complete,
@@ -370,8 +368,10 @@ and the agent stops looking.
 
 ## Languages
 
-Seven languages extract symbols and resolve cross-file edges: **TypeScript,
-JavaScript, Python, Go, Rust, Java, C#**.
+Seven deep language packs extract symbols and resolve cross-file edges with
+origin tracking: **TypeScript, JavaScript, Python, Go, Rust, Java, C#**. Four
+additional packs extract structure and definitions for **Bash, JSON, CSS, and
+HTML** (with Bash resolving function calls).
 
 Packs load from what the project actually is. `cgraph` reads your manifests —
 `*.csproj`, `package.json`, `pom.xml`, `pyproject.toml`, `go.mod`, `Cargo.toml` —
@@ -391,9 +391,9 @@ Frameworks are detected from every manifest in the tree, not just the root one �
 in a monorepo the root `package.json` holds tooling while Angular or React lives
 in `web/package.json`.
 
-Another 30 grammars are detected and listed by `map` but contribute no symbols
-until someone writes queries for them — `cgraph doctor` says so explicitly rather
-than leaving you to wonder why `find` is empty.
+Another 25 grammars are detected and listed by `map` as stubs until queries are
+written for them — `cgraph doctor` says so explicitly rather than leaving you
+to wonder why `find` is empty.
 
 ### Adding a language
 
@@ -438,8 +438,8 @@ server spends 3-4k tokens forever to save tokens on retrieval.
 
 | Tool | Replaces |
 |---|---|
-| `map` | `ls`, `glob`, exploratory reads, **and** callers/callees/impact/path (nothing, previously) — pass `path` for an outline or `symbol` for relationships, never both |
-| `find` | `grep` — by name ("login" finds `handleLogin`), by description ("retry failed upload" searches docs and function bodies), or by quoted literal text, reported under the symbol each line is in |
+| `map` | `ls`, `glob`, exploratory reads, **and** `callers`/`callees`/`explore`/`importers`/`impact`/`path` — pass `path` for an outline (`detail: "full"` adds docs) or `symbol` (supports `Class.method` / `Class#method`, `exact: true`, `limit`) for deduplicated relationships, never both |
+| `find` | `grep` — by symbol name (`"handleLogin"`, `"Store.open"`), by behavior ("retry failed upload" searches names, signatures, docs, and function bodies), or by `"quoted literal text"` grouped under each enclosing symbol, returning exact `path:start-end` ranges |
 
 `read` and `status` are deliberately not MCP tools: every harness already has
 an exact, line-based file reader, and freshness is handled automatically (a
@@ -455,10 +455,10 @@ and the project is trusted, so its schema costs nothing otherwise.
 
 | Where the tokens go | What cgraph does |
 |---|---|
-| Tool schemas, every turn | Two tools, and a test that fails if their schemas grow past a budget |
-| Server instructions, every session | Three sentences. Clients that defer tool schemas keep these in context instead and use them to decide when to load the tools |
-| The instruction block in `CLAUDE.md` / `AGENTS.md`, every session | About 350 tokens, also under a test budget |
-| Each answer | Compact text, not JSON. Locations and signatures, not bodies. Outlines omit object literals inside functions |
+| Tool schemas, every turn | Two tools (~1,279 tokens), gated by a test budget (< 1,400) |
+| Server instructions, every session | Two short sentences (< 90 tokens, test-budgeted). Clients that defer tool schemas keep these in context to decide when to load the tools |
+| The instruction block in `CLAUDE.md` / `AGENTS.md`, every session | Under 400 tokens (~393), also gated by a test budget |
+| Each answer | Compact text, not JSON. Deduplicated callers/callees with `(Nx)` counts, line ranges instead of bodies, and outlines that omit inline function object literals |
 | Oversized answers | Stopped at 10,000 tokens, see below |
 | Permission prompts and serial calls | Every tool is marked read-only, so a client can run calls in parallel and without asking |
 | Repeated context | Output order is deterministic, so identical questions give byte-identical answers |
@@ -583,15 +583,16 @@ destroy the fast-index property everything else depends on.
 
 ## Performance
 
-On llama.cpp (3,245 files, 150 MB, 727k LOC):
+On llama.cpp (4,025 files, 178 MB, 16-thread machine):
 
 | | |
 |---|---:|
-| Full index | 42s |
-| No-op update | 0.7s |
-| One file changed | ~1s |
+| Full index (parallel workers) | 3.4s |
+| No-op freshness scan (stat-only) | ~170ms |
 
-Invalidation is content-hash based, so `touch` correctly changes nothing.
+Invalidation is content-hash based, so `touch` correctly changes nothing. Large
+first-time indexes parse across a worker thread pool (cores − 1, up to 8;
+override with `--workers <n>`), while incremental updates stay single-threaded.
 
 ## Notes
 

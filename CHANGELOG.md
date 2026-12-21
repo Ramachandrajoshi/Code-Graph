@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Agents, Skills & MCP
+- **Higher-compliance agent instructions (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`,
+  `copilot-instructions.md`).** Replaced soft descriptive bullet points with an
+  imperative MCP-first workflow naming explicit parameter signatures
+  (`find(query=...)`, `map(path=...)`, `map(symbol=..., direction=...)`),
+  `explore`/`impact` directions, `Class.method` lookups, and narrow fallback
+  rules while staying under the 400-token session budget.
+- **MCP-first Agent Skill (`SKILL.md`).** Updated frontmatter `description` to
+  trigger across everyday locate/explore/trace/edit tasks, added
+  `mcp__cgraph__map` and `mcp__cgraph__find` alongside `Bash(cgraph:*)` in
+  `allowed-tools`, added a scannable MCP task-to-call table, and fixed the
+  mixed MCP/CLI syntax (`map <symbol> --dir impact` -> separate MCP vs
+  `cgraph graph` CLI sections).
+- **Sharper MCP server instructions and tool schemas.** Updated `initialize`
+  `instructions` (for deferred tool-search clients, < 90 tokens) and `map` /
+  `find` descriptions (< 1,400 tokens) to lead with imperative "Use FIRST"
+  triggers, document `Store.open` / `Store#open` qualification on `map.symbol`,
+  and warn `(not regex)` on `find.query`.
+
+### Docs
+- Cleaned up `README.md` to reflect current capabilities (origin-tracking 96%
+  proven resolution, 11 language packs, parallel indexing performance, `explore`
+  and `Class.method` examples, MCP-first Agent Skill, updated token table) and
+  removed outdated v0.7 upgrade instructions.
 
 ## [0.10.0] — 2026-12-21
 ### Graph & MCP

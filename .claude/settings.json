@@ -1,0 +1,11 @@
+{
+  "enabledMcpjsonServers": [
+    "cgraph"
+  ],
+  "permissions": {
+    "allow": [
+      "mcp__cgraph__map",
+      "mcp__cgraph__find"
+    ]
+  }
+}

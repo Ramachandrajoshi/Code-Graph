@@ -55,8 +55,21 @@ test('the description is a single rationed sentence', () => {
   assert.ok(!desc.includes('\n'), 'description must be a single line');
 });
 
-test('the body teaches the shell verbs an agent will run', () => {
+test('the body teaches MCP tools first and accurate CLI fallback', () => {
   const text = skillContent();
+  // Pre-approve both MCP tools and CLI fallback in frontmatter so harnesses do
+  // not stall on prompts or bias the model toward shell-only usage.
+  assert.match(text, /^allowed-tools:.*mcp__cgraph__map/m);
+  assert.match(text, /^allowed-tools:.*mcp__cgraph__find/m);
+  assert.match(text, /^allowed-tools:.*Bash\(cgraph:\*\)/m);
+
+  // Explicit MCP call examples prevent models from confusing CLI flags with MCP
+  // parameters (e.g. the old `map <symbol> --dir impact` mismatch).
+  assert.match(text, /find\(\{ query:/);
+  assert.match(text, /map\(\{ symbol:.*direction: "explore"/);
+  assert.match(text, /map\(\{ symbol:.*direction: "impact"/);
+  assert.ok(!/map <symbol>.*--dir/.test(text), 'must not mix MCP `map` with CLI `--dir` flag');
+
   for (const verb of ['cgraph map', 'cgraph find', 'cgraph graph']) {
     assert.ok(text.includes(verb), `body should mention \`${verb}\``);
   }

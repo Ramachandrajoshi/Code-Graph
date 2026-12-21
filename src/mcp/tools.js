@@ -44,36 +44,34 @@ export function toolDefinitions({ embeddingsEnabled = false } = {}) {
     {
       name: 'map',
       description:
-        'Two modes — pass `path` or `symbol`, never both.\n' +
+        'Use FIRST instead of ls, glob, or reading whole files — and to trace symbol ' +
+        'relationships. Two modes: pass `path` OR `symbol`, never both.\n' +
         '\n' +
-        'OUTLINE (`path`): symbol hierarchy of a repo, directory, or file, with line ' +
-        'numbers. Use instead of ls/glob, and instead of opening a file to see what is ' +
-        'in it — an outline is a fraction of the file\'s size and shows which lines ' +
-        'are worth reading.\n' +
+        'OUTLINE (`path`): symbol hierarchy of the repo, a directory, or a file with exact ' +
+        'line numbers. Inspect a file outline first, then read only the needed lines.\n' +
         '\n' +
-        'RELATE (`symbol`): callers, callees, importers, blast-radius impact, or the call ' +
-        'path to another symbol. Run it before changing anything shared. Edges marked ' +
-        '"!" are guessed from a name match, not proven through an import; verify them.',
+        'RELATE (`symbol`): callers, callees, importers, blast-radius impact, call path, ' +
+        'or `explore` (callers+callees with line ranges). Run `impact` before editing ' +
+        'shared code. Edges marked "!" are inferred from a name match, not proven — verify them.',
       annotations,
       inputSchema: {
         type: 'object',
         properties: {
-          path: { type: 'string', description: 'Outline mode. Repo-relative; omit for the whole repo.' },
+          path: { type: 'string', description: 'Outline mode. Repo-relative path; omit for repo root.' },
           kinds: { type: 'array', items: { type: 'string' }, description: 'Outline: filter, e.g. ["class","function"].' },
-          symbol: { type: 'string', description: 'Relate mode. Symbol to trace relationships for.' },
+          symbol: { type: 'string', description: 'Relate mode. Symbol name or qualified form (e.g. "Store.open", "Store#open").' },
           direction: {
             type: 'string',
             enum: ['callers', 'callees', 'importers', 'impact', 'path', 'explore'],
             description:
-              'Relate mode, default "callers". callees = what it calls. importers = files ' +
-              'importing its file. impact = everything transitively affected by changing it. ' +
-              'path = call path to `to`. explore = callers and callees together in one call, ' +
-              'each with exact start-end line ranges.',
+              'Relate mode, default "callers". explore = callers+callees with start-end ' +
+              'ranges in one call. impact = transitive blast radius. callees = what it calls. ' +
+              'importers = files importing its file. path = call path to `to`.',
           },
-          to: { type: 'string', description: 'Relate: destination symbol, required for direction=path.' },
-          depth: { type: 'integer', description: 'Outline: directory levels (default 1). Relate: traversal depth for impact/path.' },
-          detail: { type: 'string', enum: ['outline', 'full'], description: 'Outline verbosity (default "outline"). "full" adds doc comments — more tokens, opt-in.' },
-          exact: { type: 'boolean', description: 'Relate: proven edges only, hide name-match guesses.' },
+          to: { type: 'string', description: 'Relate: destination symbol, required for direction="path".' },
+          depth: { type: 'integer', description: 'Outline: directory levels (default 1). Relate: max hops for impact/path.' },
+          detail: { type: 'string', enum: ['outline', 'full'], description: 'Outline verbosity (default "outline"). "full" adds doc comments — more tokens.' },
+          exact: { type: 'boolean', description: 'Relate: proven edges only, hide inferred ("!") guesses.' },
           limit: { type: 'integer', description: 'Relate: max results.' },
           budget,
         },
@@ -83,23 +81,22 @@ export function toolDefinitions({ embeddingsEnabled = false } = {}) {
     {
       name: 'find',
       description:
-        'Search code. Use instead of grep. Takes a name ("handleLogin", or part of ' +
-        'one), or a few words describing what the code does ("retry failed upload") — ' +
-        'names, signatures, docs and function bodies are all searched. Returns ranked ' +
-        'definitions as path:start-end, the exact lines to read. Put literal text in ' +
-        'quotes ("connection refused") to get every line containing it, grouped under ' +
-        'the symbol each is in.',
+        'Use FIRST instead of grep to locate code. Accepts a symbol name ("handleLogin", ' +
+        '"Store.open"), keywords describing behavior ("retry failed upload"), or literal ' +
+        'text in quotes ("connection refused") to list every matching line under its ' +
+        'enclosing symbol. Searches names, signatures, docs, and function bodies; returns ' +
+        'ranked path:start-end ranges to read directly.',
       annotations,
       inputSchema: {
         type: 'object',
         properties: {
-          query: { type: 'string' },
+          query: { type: 'string', description: 'Symbol name, behavior keywords, or "quoted literal text" (not regex).' },
           kind: {
             type: 'string',
             enum: ['class', 'interface', 'function', 'method', 'field', 'var', 'const', 'type', 'enum'],
           },
           lang: { type: 'string' },
-          path: { type: 'string', description: 'Path prefix filter.' },
+          path: { type: 'string', description: 'Repo-relative path prefix filter.' },
           limit: { type: 'integer' },
           budget,
         },

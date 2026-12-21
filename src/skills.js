@@ -126,60 +126,76 @@ export function skillFile(root, scope = 'project', target = 'claude') {
 export function skillContent() {
   return `---
 name: ${SKILL_NAME}
-description: Structural questions about this codebase — where a symbol is defined, what calls or imports it, everything a change breaks, or what a file contains. Returns exact locations in a fraction of the tokens of grep, glob and whole-file reads. Reach for this before grep, ls, glob, or opening files.
-allowed-tools: Bash(cgraph:*)
+description: ALWAYS use before grep, glob, ls, or reading whole files when locating code, searching symbols/text, exploring directories/files, tracing callers/callees/call paths, or checking impact before edits. Drives cgraph MCP tools (find, map) with CLI fallback for exact path:start-end locations.
+allowed-tools: mcp__cgraph__map, mcp__cgraph__find, Bash(cgraph:*)
 ---
 
 # cgraph — code navigation
 
-A pre-built graph of this repository is indexed in \`.cgraph/\`. Query it for
-structure instead of scanning text. \`map\` and \`find\` answer where to look;
-they return exact locations, not files to read.
+This repository has a pre-built code graph in \`.cgraph/\`. **Start with cgraph
+instead of \`grep\`, \`glob\`, \`ls\`, or whole-file reads** — it returns exact
+\`path:start-end\` locations in a fraction of the tokens.
 
-Prefer the MCP tools \`map\` and \`find\` if they are available; if not, run the
-same command from the shell (below). Never stall on a missing MCP server — the
-CLI works on its own.
+## Workflow
 
-## map — outline, or trace relationships
+1. **Locate or orient** with \`find\` or \`map\` (\`path\`).
+2. **Trace relationships** with \`map\` (\`symbol\`) — use \`explore\` to inspect
+   callers and callees in one call, and \`impact\` before editing shared code.
+3. **Read only the returned line ranges** with your file reader.
+4. Fall back to \`grep\`/\`glob\` only for regex search, non-indexed files, or if
+   \`find\` returns no match.
 
-Pass \`path\` for an outline, \`symbol\` for relationships. Never both.
+**Tool choice:** Prefer the \`cgraph\` MCP tools (\`find\`, \`map\`) whenever they
+are available. If MCP tools are unavailable in this session, run the \`cgraph\`
+CLI from the shell instead — never stall on a missing MCP server; the CLI works
+on its own.
+
+## MCP tools (preferred)
+
+Pass \`path\` OR \`symbol\` to \`map\`, never both. Qualified names like \`Store.open\`
+or \`Store#open\` work directly.
+
+| Task | MCP call |
+|---|---|
+| Locate symbol or behavior | \`find({ query: "retry failed upload" })\` |
+| Filter by kind or path | \`find({ query: "Store", kind: "class", path: "src/core" })\` |
+| Search exact literal text | \`find({ query: '"connection refused"' })\` |
+| Outline repo or directory | \`map({ path: "src/packs", depth: 2 })\` (omit \`path\` for root) |
+| Outline file before reading | \`map({ path: "src/core/store.js" })\` (\`detail: "full"\` adds docs) |
+| Callers + callees in one call | \`map({ symbol: "Store.open", direction: "explore" })\` |
+| Blast radius before editing | \`map({ symbol: "estimate", direction: "impact" })\` |
+| Callers / callees / importers | \`map({ symbol: "handleLogin", direction: "callers" })\` |
+| Call path between symbols | \`map({ symbol: "a", direction: "path", to: "b" })\` |
+
+## CLI fallback (when MCP is unavailable)
 
 \`\`\`bash
-cgraph map                      # outline the whole repo
-cgraph map src/core/store.js    # a file's symbols with line numbers
-cgraph map src/packs --depth 2  # a directory tree
-cgraph graph estimate --dir impact    # blast radius of changing \`estimate\`
-cgraph graph handleLogin --dir callers  # who calls it
-cgraph graph a --dir path --to b        # call path between two symbols
+cgraph find login                       # name or substring
+cgraph find retry failed upload         # behavior / docs / body words
+cgraph find Store --kind class          # filtered by kind
+cgraph find '"connection refused"'      # quoted literal text under enclosing symbol
+
+cgraph map                              # outline the whole repo
+cgraph map src/core/store.js            # a file's symbols with line numbers
+cgraph map src/packs --depth 2          # a directory tree
+
+cgraph graph Store.open --dir explore   # callers + callees with line ranges
+cgraph graph estimate --dir impact      # blast radius before editing
+cgraph graph handleLogin --dir callers  # callers (also: callees, importers)
+cgraph graph a --dir path --to b        # shortest call path between symbols
 \`\`\`
-
-- Call \`map\` on a file before opening it: the outline is a fraction of the
-  file's size and shows which symbol is worth reading.
-- Before changing anything shared, run \`map <symbol>\` with \`--dir impact\` to
-  see what depends on it.
-
-## find — ranked code search (replaces grep)
-
-\`\`\`bash
-cgraph find login                   # a name, or part of one: finds \`handleLogin\`
-cgraph find retry failed upload     # or describe it: docs and function bodies are searched
-cgraph find Store --kind class
-cgraph find '"connection refused"'  # quoted: every line with that text, by enclosing symbol
-\`\`\`
-
-Returns ranked definitions as \`path:start-end\` — read exactly those lines. A
-query that matches no symbol is tried as literal text before it gives up.
 
 ## Rules
 
-- Edges marked \`!\` are **inferred** from a name match, not proven through an
-  import. Verify before relying on them.
-- The index refreshes itself before every call. If it still looks stale, run
-  \`cgraph update\`.
-- Use your own file reader for the line ranges \`map\` and \`find\` return.
-  For string literals and comments, quote the text: \`find '"some text"'\`.
-- \`--budget <n>\` caps a response's tokens. A truncated answer always says
-  so and counts what it dropped — narrow the path or raise the budget.
+- **Verify inferred edges (\`!\`):** edges marked \`!\` are guessed from a name
+  match, not proven through imports. Pass \`exact: true\` (CLI \`--exact\`) for
+  proven edges only.
+- **Disambiguate when warned:** if \`map\`/\`graph\` reports multiple matching
+  symbols, re-run with a qualified name (\`Class.method\` or \`path::name\`).
+- **Freshness:** the index refreshes automatically before every call. Run
+  \`cgraph update\` if results still look stale.
+- **Loud truncation:** responses announce any dropped lines or symbols. Narrow
+  \`path\` or raise \`budget\` (\`--budget <n>\`) when needed.
 `;
 }
 

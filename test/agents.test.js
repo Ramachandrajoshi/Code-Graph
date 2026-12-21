@@ -374,11 +374,13 @@ test('running writeClaudeSettings twice changes nothing the second time', () => 
 
 test('the instruction block names the tools and the grep replacement', () => {
   const block = instructionBlock();
-  for (const tool of ['map', 'find', 'read', 'graph', 'update']) {
+  for (const tool of ['map', 'find', 'read', 'graph', 'update', 'explore', 'impact']) {
     assert.match(block, new RegExp(`\\b${tool}\\b`), `should mention ${tool}`);
   }
   assert.match(block, /grep/, 'the behaviour being replaced must be named');
+  assert.match(block, /glob/, 'glob reflex must also be named');
   assert.match(block, /inferred/i, 'inferred edges are the one thing that can mislead');
+  assert.match(block, /MCP/, 'must anchor explicitly on MCP tools, not just CLI');
 });
 
 test('the instruction block stays small enough to sit in every session', async () => {

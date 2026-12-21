@@ -60,22 +60,13 @@ matters.
   child. Attach captures to the declaration itself.
 
 <!-- cgraph:start -->
-## Code navigation: use cgraph, not grep
+## Code navigation: ALWAYS use cgraph first
 
-This repo has a cgraph index. Unless you already know the exact lines you need:
+This repo has a `cgraph` index. **Before `grep`, `glob`, `ls`, or whole-file reads**, call the `cgraph` MCP tools:
 
-- `find <query>` instead of grep. A name or part of one ("login" finds
-  "handleLogin"), or what the code does ("retry failed upload"): ranked
-  definitions as `path:start-end`, the lines to read. Quote literal text
-  (`"connection refused"`) to get each matching line under its symbol.
-- `map <path>` instead of ls/glob or opening a file: a symbol outline with
-  line numbers, a fraction of the file's size. Then read only those lines.
-- `map <symbol>` for callers, callees and call paths. Use `direction=impact`
-  before changing anything shared.
+- `find(query=...)` — symbols (`"handleLogin"`, `"Store.open"`), concepts (`"retry failed upload"`), or quoted literals (`'"connection refused"'`). Returns `path:start-end` lines.
+- `map(path=...)` — outline repo (omit `path`), dir, or file before reading.
+- `map(symbol=..., direction=...)` — `explore` (callers+callees), `impact` (before editing shared code), `callers`, `callees`, `importers`, `path` (`to`).
 
-`map` takes a `path` or a `symbol`, never both. Edges marked `!` are
-**inferred** from a name match, not proven — verify them. Read file contents
-with your own reader, using the line ranges these return. The index refreshes
-itself; `cgraph update` forces it. Without
-the MCP tools, the shell has the same data: `cgraph map|find|graph|read`.
+Read only returned `path:start-end` lines; use `grep`/`glob` only for regex, unindexed files, or empty `find`. Pass `path` OR `symbol` to `map`, never both. Verify `!` **inferred** edges. Auto-refreshes (`cgraph update`). No MCP? CLI: `cgraph find|map|graph|read`.
 <!-- cgraph:end -->

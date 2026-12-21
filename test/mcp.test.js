@@ -169,8 +169,14 @@ const CHAIN = {
 test('tool schemas stay within their token budget', () => {
   // Guards against description creep. Every token here is paid on every turn of
   // every conversation, forever.
-  const tokens = estimate(JSON.stringify(toolDefinitions({})));
+  const defs = toolDefinitions({});
+  const tokens = estimate(JSON.stringify(defs));
   assert.ok(tokens < 1400, `tool schemas cost ${tokens} tokens; budget is 1400`);
+  // Qualified names and non-regex guidance directly improve call accuracy.
+  const mapTool = defs.find((t) => t.name === 'map');
+  const findTool = defs.find((t) => t.name === 'find');
+  assert.match(mapTool.inputSchema.properties.symbol.description, /Store\.open/);
+  assert.match(findTool.inputSchema.properties.query.description, /not regex/i);
 });
 
 test('map exposes a small detail enum and stays under the budget gate', () => {

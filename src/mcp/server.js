@@ -34,9 +34,9 @@ import { isTrusted } from '../core/trust.js';
  * every session, whether or not a tool is ever called.
  */
 const INSTRUCTIONS =
-  'Code graph of this repo. To locate code use `find`, not grep: a name, what the code ' +
-  'does, or "quoted text". To see what a file or directory contains, or what calls or is ' +
-  'affected by a symbol, use `map`, not ls or reading files. Both give line ranges.';
+  'Code graph of this repo. ALWAYS load and call before grep, glob, ls, or whole-file ' +
+  'reads: `find` locates symbols, concepts, or "quoted text"; `map` outlines dirs/files ' +
+  '(`path`) or traces callers, callees, explore, impact (`symbol`).';
 
 export async function createServer({ root, version }) {
   const config = loadConfig(root ?? process.cwd(), root ? { root } : {});

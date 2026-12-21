@@ -127,6 +127,20 @@
   left: [(identifier) (member_expression)] @name
   right: (_) @receiver) @reference.bind
 
+; `for (const q of QUESTIONS)` binds the loop variable to the iterable, so
+; member calls on it (`q.ask(ctx)`) keep the arguments that flow into the
+; callbacks stored in the array. Without this the loop variable has no origin
+; and every parameter of every sibling element method silently loses it.
+; `for..in` is deliberately not matched: there the variable holds a key, not
+; an element. The grammar is flat (`for`, `const`, name, `of`, iterable) and
+; the anchors keep the keyword pair from matching across the body.
+(for_in_statement
+  (identifier) @name
+  .
+  "of"
+  .
+  (_) @receiver) @reference.bind
+
 ; Object destructuring from an expression: `const { store, registry: reg } = expr`.
 (variable_declarator
   name: (object_pattern (shorthand_property_identifier_pattern) @name)

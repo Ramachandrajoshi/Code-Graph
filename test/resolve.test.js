@@ -933,3 +933,233 @@ test('anonymous module-level callback parameters do not emit bogus INFERRED edge
     assert.equal(orphan[0].confidence, 'INFERRED');
   } finally { fx.cleanup(); }
 });
+
+// ---------------------------------------------------------------------------
+// External return-origin over-propagation (caveat 1).
+// ---------------------------------------------------------------------------
+
+test('member calls on a library call result are builtins, handle calls stay with the library', opts, async () => {
+  // `fs.readFileSync(...)` yields a string and `execFileSync(...)` yields
+  // output — calling `.replace()`/`.trim()` on them used to label the call
+  // with the library the value came from (`node:fs`, `node:child_process`),
+  // hiding the real Array/String edge. Meanwhile genuine handle calls —
+  // `createHash().update/.digest`, `db.prepare`, `stmt.get` — MUST stay with
+  // the library: they are its API, not runtime value methods. The split is
+  // the pack's valueMethods set.
+  const fx = await buildFixture({
+    'package.json': '{"name":"t"}',
+    'src/app.js': [
+      "import fs from 'node:fs';",
+      "import { execFileSync } from 'node:child_process';",
+      "import { createHash } from 'node:crypto';",
+      "import { DatabaseSync } from 'node:sqlite';",
+      'export function run(file) {',
+      "  const text = fs.readFileSync(file, 'utf8');",
+      "  const out = execFileSync('git', ['status']);",
+      "  const digest = createHash('sha256').update(text).digest('hex');",
+      '  const db = new DatabaseSync(file);',
+      "  const stmt = db.prepare('SELECT 1');",
+      '  return {',
+      "    replaced: text.replace('a', 'b'),",
+      '    trimmed: out.trim(),',
+      '    hashed: digest.slice(0, 32),',
+      '    row: stmt.get(1),',
+      '  };',
+      '}',
+    ].join('\n') + '\n',
+  });
+  try {
+    const edges = fx.edgesFrom('run');
+    const nodeExt = (pkg) => edges.filter((e) => e.ecosystem === 'node' && e.ext_package === pkg);
+
+    // Direct import calls stay EXACT and external.
+    const fsEdges = nodeExt('fs');
+    assert.equal(fsEdges.length, 1, 'fs.readFileSync must resolve once, to node:fs');
+    assert.equal(fsEdges[0].confidence, 'EXACT');
+    assert.equal(nodeExt('child_process').length, 1, 'execFileSync stays external');
+
+    // createHash('sha256'), .update() and .digest() are all the Hash handle's
+    // own API — three EXACT edges to node:crypto:createHash, none to builtins.
+    const cryptoEdges = nodeExt('crypto');
+    assert.equal(cryptoEdges.length, 3, 'createHash + update + digest stay with node:crypto');
+    assert.ok(cryptoEdges.every((e) => e.confidence === 'EXACT' && e.ext_symbol === 'createHash'));
+
+    // new DatabaseSync, db.prepare and stmt.get are handle calls: EXACT,
+    // with the named driver (the openDatabase-style consensus keeps it).
+    const sqliteEdges = nodeExt('sqlite');
+    assert.equal(sqliteEdges.length, 3, 'new DatabaseSync + prepare + stmt.get stay external');
+    assert.ok(sqliteEdges.every((e) => e.confidence === 'EXACT' && e.ext_symbol === 'DatabaseSync'));
+
+    // Value methods on those results are runtime calls — builtins, honestly
+    // INFERRED because the value's type is not proven.
+    const bi = (sym) => edges.find((e) => e.ecosystem === 'builtin' && e.ext_symbol === sym);
+    for (const sym of ['replace', 'trim', 'slice']) {
+      const e = bi(sym);
+      assert.ok(e, `text.replace/out.trim/digest.slice must classify as builtin ${sym}`);
+      assert.equal(e.confidence, 'INFERRED', `builtin ${sym} on an untyped library result is a guess`);
+    }
+  } finally { fx.cleanup(); }
+});
+
+test('a function returning two different externals keeps a usable handle origin', opts, async () => {
+  // openDatabase() returns `new DatabaseSync(file)` or the better-sqlite3
+  // fallback. The candidates disagree, so no single origin is provable — but
+  // dropping the origin entirely (as a strict consensus would) loses every
+  // `this.db.prepare`/`this.db.exec` edge in the file. The first external in
+  // source order is carried, marked derived: handle calls stay EXACT on it,
+  // value-method calls fall to the builtin guess instead of inheriting the
+  // driver's name.
+  const fx = await buildFixture({
+    'package.json': '{"name":"t"}',
+    'src/store.js': [
+      "import { DatabaseSync } from 'node:sqlite';",
+      'async function openDatabase(file) {',
+      '  try {',
+      '    return new DatabaseSync(file);',
+      '  } catch {',
+      "    const { default: Better } = await import('better-sqlite3');",
+      '    return new Better(file);',
+      '  }',
+      '}',
+      'export class Store {',
+      '  constructor(db) { this.db = db; }',
+      '  stmt(sql) { return this.db.prepare(sql); }',
+      '  exec(sql) { return this.db.exec(sql); }',
+      '  get(sql) { return this.stmt(sql).get(sql); }',
+      '}',
+      'export async function open(file) {',
+      '  const db = await openDatabase(file);',
+      '  return new Store(db);',
+      '}',
+    ].join('\n') + '\n',
+  });
+  try {
+    const sqlite = (from) => fx.edgesFrom(from).filter((e) => e.ecosystem === 'node' && e.ext_package === 'sqlite');
+
+    const prepare = sqlite('stmt');
+    assert.ok(prepare.length, 'this.db.prepare must keep its node:sqlite edge');
+    assert.equal(prepare[0].confidence, 'EXACT');
+
+    const exec = sqlite('exec');
+    assert.ok(exec.length, 'this.db.exec must keep its node:sqlite edge');
+    assert.equal(exec[0].confidence, 'EXACT');
+
+    // this.stmt(sql).get(...) is a handle call on a derived value: EXACT,
+    // still node:sqlite — not a builtin `get` guess.
+    const getEdges = fx.edgesFrom('get');
+    assert.ok(getEdges.some((e) => e.dst_name === 'stmt' && e.confidence === 'EXACT'),
+      'this.stmt(sql) still resolves to Store#stmt');
+    const getSqlite = getEdges.filter((e) => e.ecosystem === 'node' && e.ext_package === 'sqlite');
+    assert.equal(getSqlite.length, 1, 'stmt().get() stays one node:sqlite edge');
+    assert.equal(getSqlite[0].confidence, 'EXACT');
+    assert.equal(getSqlite[0].ext_symbol, 'DatabaseSync');
+  } finally { fx.cleanup(); }
+});
+
+// ---------------------------------------------------------------------------
+// Builtin name-guesses vs real project methods (caveat 2).
+// ---------------------------------------------------------------------------
+
+test('a for-of over an array of callbacks feeds every sibling method the call-site arguments', opts, async () => {
+  // `for (const q of QUESTIONS) q.ask(ctx)` — without a bind for the loop
+  // variable, `q` has no origin, `q.ask` resolves nowhere, and `ctx` never
+  // reaches the six `ask` callbacks in bench/run.js. With it, the element
+  // member fans out to ALL same-named siblings, so each `ask` receives `ctx`
+  // and `ctx.store.get(...)` traces to Store#get as EXACT instead of falling
+  // back to a builtin `get` guess.
+  const fx = await buildFixture({
+    'package.json': '{"name":"t"}',
+    'lib/store.js': [
+      'export class Store {',
+      '  constructor(db) { this.db = db; }',
+      "  get(key) { return this.db[key]; }",
+      '}',
+    ].join('\n') + '\n',
+    'lib/app.js': [
+      "import { Store } from './store';",
+      'function makeContext(store) { return { store, root: "/" }; }',
+      'const QUESTIONS = [',
+      "  { id: 'a', ask: (ctx) => ctx.store.get('x') },",
+      "  { id: 'b', ask: (ctx) => ctx.store.get('y') },",
+      '];',
+      'export function run(db) {',
+      '  const store = new Store(db);',
+      '  const ctx = makeContext(store);',
+      '  for (const q of QUESTIONS) { q.ask(ctx); }',
+      '}',
+    ].join('\n') + '\n',
+  });
+  try {
+    const asks = fx.store.all(`
+      SELECT n.id FROM nodes n JOIN files f ON f.id = n.file_id
+       WHERE f.path = 'lib/app.js' AND n.name = 'ask' AND n.kind = 'method'
+    `);
+    assert.equal(asks.length, 2, 'both QUESTIONS entries must define their ask');
+
+    const storeGet = fx.store.get(`
+      SELECT n.id FROM nodes n JOIN files f ON f.id = n.file_id
+       WHERE f.path = 'lib/store.js' AND n.name = 'get' AND n.kind = 'method'
+    `);
+    assert.ok(storeGet, 'Store#get must exist');
+
+    for (const a of asks) {
+      const edge = fx.store.get(
+        'SELECT confidence FROM edges WHERE src_id = ? AND dst_id = ?', a.id, storeGet.id);
+      assert.ok(edge, 'every sibling ask must reach Store#get through the traced ctx');
+      assert.equal(edge.confidence, 'EXACT',
+        'ctx.store.get is proven through the origin graph, not guessed');
+    }
+  } finally { fx.cleanup(); }
+});
+
+test('provable builtin receivers stay EXACT while untraced collisions are INFERRED', opts, async () => {
+  // `results.push()` after `results = []`, `m.get()` after `new Map()` and
+  // `text.split(',').map()` are runtime calls by construction — they must not
+  // be downgraded just because the project happens to define `push`/`get`/
+  // `map` methods elsewhere. A receiver that cannot be traced at all
+  // (`store.get()` where `store` is an unbound parameter) IS a guess when the
+  // name collides, and must say so.
+  const fx = await buildFixture({
+    'package.json': '{"name":"t"}',
+    'lib/collide.js': [
+      'export class IgnoreStack {',
+      '  push(item) { return this; }',
+      '  get(key) { return key; }',
+      '  map(xs) { return xs; }',
+      '}',
+    ].join('\n') + '\n',
+    'lib/app.js': [
+      'export function collect() {',
+      '  const results = [];',
+      '  results.push(1);',
+      '  const m = new Map();',
+      "  m.get('k');",
+      "  const text = 'a,b';",
+      "  return text.split(',').map((s) => s.trim());",
+      '}',
+      'export function untraced(store) {',
+      "  return store.get('k');",
+      '}',
+    ].join('\n') + '\n',
+  });
+  try {
+    const builtinOf = (from, sym) => fx.edgesFrom(from)
+      .find((e) => e.ecosystem === 'builtin' && e.ext_symbol === sym);
+
+    // Provable receivers: EXACT builtin edges, and no local collision edges.
+    for (const sym of ['push', 'get', 'split', 'map']) {
+      const e = builtinOf('collect', sym);
+      assert.ok(e, `collect must classify ${sym} as builtin`);
+      assert.equal(e.confidence, 'EXACT', `provably runtime ${sym} must not be downgraded`);
+    }
+    assert.equal(fx.edge('collect', 'push'), undefined, 'results.push must not hit IgnoreStack#push');
+    assert.equal(fx.edge('collect', 'map'), undefined, 'split(...).map must not hit IgnoreStack#map');
+
+    // Untraced receiver + colliding name: an honest guess, labelled as one.
+    const untracedGet = builtinOf('untraced', 'get');
+    assert.ok(untracedGet, 'untraced store.get still classifies as builtin get');
+    assert.equal(untracedGet.confidence, 'INFERRED',
+      'a builtin name on an untraced receiver is a guess when the project defines get');
+    assert.equal(fx.edge('untraced', 'get'), undefined, 'and must not claim IgnoreStack#get as proof');
+  } finally { fx.cleanup(); }
+});

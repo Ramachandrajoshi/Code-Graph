@@ -89,4 +89,49 @@ export const METHODS = new Set([
   'info', 'debug', 'trace', 'nextTick',
 ]);
 
-export default { globals: GLOBALS, methods: METHODS, package: 'javascript' };
+/**
+ * Methods that belong to runtime *values* — Array, String, Object, Number,
+ * Math, JSON, Date — as opposed to methods of host or library handles
+ * (EventEmitter, SQLite statement, Hash, Response, ...).
+ *
+ * When a receiver's origin is the result of a call into unknown-typed code
+ * (`db.prepare(sql)`, `fs.readFileSync(...)`), a value-method name is far more
+ * likely a runtime call on the returned data than a method of the library's
+ * own object: `rows.map()` on query results, `text.replace()` on a file read.
+ * A handle name (`get`, `all`, `digest`, `on`) is not — those are the shapes
+ * library objects expose, and pointing them at the runtime would mislabel a
+ * genuine handle call. The resolver uses this split for `derived` origins.
+ *
+ * Subset of METHODS; names appearing in both an Array and a Map/Set section
+ * (`entries`, `keys`, `values`) count as value methods, because the data
+ * shapes that carry them are what flows through query and file pipelines.
+ */
+export const VALUE_METHODS = new Set([
+  // Array
+  'at', 'concat', 'copyWithin', 'entries', 'every', 'fill', 'filter', 'find',
+  'findIndex', 'findLast', 'findLastIndex', 'flat', 'flatMap', 'forEach',
+  'from', 'includes', 'indexOf', 'isArray', 'join', 'keys', 'lastIndexOf',
+  'map', 'pop', 'push', 'reduce', 'reduceRight', 'reverse', 'shift', 'slice',
+  'some', 'sort', 'splice', 'unshift', 'values', 'toSorted', 'toReversed',
+  'with',
+
+  // String
+  'charAt', 'charCodeAt', 'codePointAt', 'endsWith', 'localeCompare', 'match',
+  'matchAll', 'normalize', 'padEnd', 'padStart', 'repeat', 'replace',
+  'replaceAll', 'search', 'split', 'startsWith', 'substring', 'substr',
+  'toLowerCase', 'toUpperCase', 'trim', 'trimEnd', 'trimStart', 'raw',
+
+  // Object / Reflect (toString and valueOf exist on every object)
+  'assign', 'create', 'defineProperties', 'defineProperty', 'freeze',
+  'fromEntries', 'getOwnPropertyDescriptor', 'getOwnPropertyNames',
+  'getPrototypeOf', 'hasOwn', 'hasOwnProperty', 'is', 'isFrozen', 'isSealed',
+  'seal', 'setPrototypeOf', 'toString', 'valueOf',
+
+  // Number / Math / JSON / Date
+  'abs', 'ceil', 'floor', 'isInteger', 'isSafeInteger', 'max', 'min', 'pow',
+  'random', 'round', 'sign', 'sqrt', 'trunc', 'toFixed', 'toPrecision',
+  'parse', 'stringify', 'toISOString', 'toJSON', 'toLocaleString',
+  'toLocaleTimeString', 'getTime', 'now',
+]);
+
+export default { globals: GLOBALS, methods: METHODS, valueMethods: VALUE_METHODS, package: 'javascript' };

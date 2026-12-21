@@ -81,6 +81,11 @@ function parseReceiverSteps(expr, depth = 0) {
   const rawSegments = splitTopLevelMember(clean);
   if (!rawSegments.length) return [];
 
+  // `new Foo(...)` yields an instance of the external itself; `foo(...)`
+  // yields the function's return value. The resolver treats those differently,
+  // so the distinction has to survive parsing (unwrapOuter strips the keyword).
+  const constructed = isConstruction(expr);
+
   const steps = [];
   for (let i = 0; i < rawSegments.length; i++) {
     const seg = rawSegments[i].trim();
@@ -114,10 +119,20 @@ function parseReceiverSteps(expr, depth = 0) {
       called: suffix.called,
       indexed: suffix.indexed,
       stringArg: suffix.stringArg,
+      constructed: steps.length === 0 && constructed,
     });
   }
 
   return steps;
+}
+
+/** True when the expression (outside balanced parens) begins a `new` call. */
+function isConstruction(expr) {
+  let s = String(expr).trim();
+  while (s.length >= 2 && s[0] === '(' && findMatchingDelim(s, 0, '(', ')') === s.length - 1) {
+    s = s.slice(1, -1).trim();
+  }
+  return /^new(?![\w$])/.test(s);
 }
 
 /** Strip trailing semicolons, whitespace, balanced outer parens, and leading keywords. */
@@ -391,6 +406,30 @@ function parseObjectLiteralKeys(expr) {
   return keys.size ? keys : null;
 }
 
+/**
+ * If `expr` is an array literal or a single string literal, return which.
+ *
+ * These are the two values a bind can prove without any origin graph: `[]`
+ * and `'text'` are runtime values by construction, so a method call on them
+ * (`results.push(...)`, `text.trim()`) is proven, not guessed — even when the
+ * project defines a method of the same name. Object literals are handled
+ * separately: their keys become an origin (`parseObjectLiteralKeys`).
+ */
+function parseLiteralOriginKind(expr) {
+  if (!expr) return null;
+  const clean = unwrapOuter(String(expr));
+  if (!clean) return null;
+  if (clean[0] === '[' && findMatchingDelim(clean, 0, '[', ']') === clean.length - 1) {
+    return 'array';
+  }
+  const q = clean[0];
+  if (q === "'" || q === '"' || q === '`') {
+    const end = skipString(clean, 0);
+    if (end === clean.length - 1) return 'string';
+  }
+  return null;
+}
+
 /** Test whether `ident` appears as a whole identifier inside `text`. */
 function hasIdentifier(text, ident) {
   if (!text || !ident) return false;
@@ -402,6 +441,41 @@ function hasIdentifier(text, ident) {
     idx = text.indexOf(ident, idx + 1);
   }
   return false;
+}
+
+/**
+ * Apply the external-origin boundary to a step chain.
+ *
+ * An external origin proves where a value came from, not what it is. It
+ * survives property access (`sqlite.DatabaseSync`) and calling the external
+ * itself (`new Worker()`, `express()`: an instance or product of that very
+ * export), but a call or subscript on any LATER step (`fs.readFileSync(p)`,
+ * `db.prepare(sql).all()`, `pkg.items[0]`) yields a value of unknown type.
+ * Carrying the external's identity past that point labels `text.replace()` a
+ * call into `node:fs` and `rows.slice()` a call into `DatabaseSync`, so the
+ * origin is marked `derived` instead: provably not project code, but untyped.
+ *
+ * @param {object} origin external origin produced at step `k`
+ * @param {object[]} steps the full parsed chain
+ * @param {number} k index of the step that produced `origin`
+ * @param {boolean} followLastReturn whether a trailing call is evaluated
+ */
+function deriveExternal(origin, steps, k, followLastReturn) {
+  if (origin.derived) return origin;
+  const at = steps[k];
+  // Calling an imported function yields its RETURN VALUE, not the function:
+  // `execFileSync(...)` is a string, `createHash(...)` a Hash. Constructing
+  // (`new Worker()`) yields an instance of the external itself and keeps its
+  // identity; a subscript yields an element of unknown type.
+  if (at?.called && !at.constructed) return { externalId: origin.externalId, derived: true };
+  if (at?.indexed) return { externalId: origin.externalId, derived: true };
+  for (let j = k + 1; j < steps.length; j++) {
+    const s = steps[j];
+    if (s.indexed || (s.called && (j < steps.length - 1 || followLastReturn))) {
+      return { externalId: origin.externalId, derived: true };
+    }
+  }
+  return origin;
 }
 
 /** Nearest enclosing class node for `nodeId`, or null. */
@@ -429,9 +503,15 @@ function mergeConsensus(origins, symbols) {
   let nodeId = first.nodeId ?? null;
   let fileIds = first.fileIds ?? null;
   let literalKeys = first.literalKeys ? new Set(first.literalKeys) : null;
+  // One derived candidate makes the merge derived: claiming the external's
+  // own type for a value that is sometimes a call result would overstate it.
+  let derived = Boolean(first.derived);
+  let builtin = Boolean(first.builtin);
 
   for (let i = 1; i < origins.length; i++) {
     const o = origins[i];
+    if (o.derived) derived = true;
+    if (Boolean(o.builtin) !== builtin) return null;
     if ((o.fileId ?? null) !== fileId || (o.externalId ?? null) !== externalId) {
       return null;
     }
@@ -459,11 +539,13 @@ function mergeConsensus(origins, symbols) {
     if (!fileIds && o.fileIds) fileIds = o.fileIds;
   }
 
-  if (externalId != null) return { externalId };
+  if (externalId != null) return derived ? { externalId, derived: true } : { externalId };
   if (fileId != null) {
-    return literalKeys
+    const merged = literalKeys
       ? { fileId, nodeId, fileIds, literalKeys }
       : { fileId, nodeId, fileIds };
+    if (builtin) merged.builtin = true;
+    return merged;
   }
   return null;
 }
@@ -473,7 +555,9 @@ function sameOrigin(a, b) {
   if (!a || !b) return false;
   if ((a.fileId ?? null) !== (b.fileId ?? null)
     || (a.nodeId ?? null) !== (b.nodeId ?? null)
-    || (a.externalId ?? null) !== (b.externalId ?? null)) {
+    || (a.externalId ?? null) !== (b.externalId ?? null)
+    || Boolean(a.derived) !== Boolean(b.derived)
+    || Boolean(a.builtin) !== Boolean(b.builtin)) {
     return false;
   }
   if ((a.literalKeys?.size ?? 0) !== (b.literalKeys?.size ?? 0)) return false;
@@ -506,6 +590,9 @@ export class Resolver {
    */
   run({ fileIds = null } = {}) {
     const stats = { edges: 0, exact: 0, inferred: 0, external: 0, unresolved: 0, byReason: new Map() };
+    // Per-pass caches: externals are pruned and the symbol table rebuilt
+    // between runs, so nothing here may outlive one.
+    this._methodNames = new Map();
 
     this.store.transaction(() => {
       // Refs outlive resolution (they are re-resolved whenever the symbol table
@@ -695,10 +782,12 @@ export class Resolver {
     const signatureOf = new Map();  // nodeId -> signature
     const startLineOf = new Map();  // nodeId -> startLine
     const moduleOfFile = new Map(); // fileId -> synthetic module nodeId
+    const siblingsOf = new Map();   // nodeId -> ids sharing its parent AND name (only when > 1)
+    const methodNamesByLang = new Map(); // lang -> Set<method name>
 
     const rows = this.store.all(
       `SELECT n.id, n.file_id, n.parent_id, n.name, n.kind, n.is_exported, n.rank,
-              n.signature, n.start_line, p.kind AS parent_kind, f.path AS file_path
+              n.signature, n.start_line, p.kind AS parent_kind, f.path AS file_path, f.lang
          FROM nodes n
          JOIN files f ON f.id = n.file_id
          LEFT JOIN nodes p ON p.id = n.parent_id
@@ -719,7 +808,22 @@ export class Resolver {
 
       if (r.parent_id != null) {
         const pkey = `${r.parent_id}\0${r.name}`;
-        if (!byParentName.has(pkey)) byParentName.set(pkey, r.id);
+        const first = byParentName.get(pkey);
+        if (first === undefined) byParentName.set(pkey, r.id);
+        else {
+          // `[{ ask() {} }, { ask() {} }]` gives the array two `ask` children;
+          // byParentName keeps the first, siblingsOf remembers all of them.
+          let group = siblingsOf.get(first);
+          if (!group) siblingsOf.set(first, (group = [first]));
+          group.push(r.id);
+          siblingsOf.set(r.id, group);
+        }
+      }
+
+      if (r.kind === 'method') {
+        let set = methodNamesByLang.get(r.lang);
+        if (!set) methodNamesByLang.set(r.lang, (set = new Set()));
+        set.add(r.name);
       }
 
       const key = `${r.file_id}\0${r.name}`;
@@ -749,6 +853,7 @@ export class Resolver {
     return {
       byName, byFileName, byParentName,
       parentOf, kindOf, fileOf, signatureOf, startLineOf, moduleOfFile,
+      siblingsOf, methodNamesByLang,
     };
   }
 
@@ -768,6 +873,23 @@ export class Resolver {
         WHERE r.kind IN (${metaList})
         ORDER BY r.id`
     );
+
+    // Per-file runtime builtins, for the origin graph's literal/constructor
+    // checks. Language knowledge stays in the packs; core only asks them.
+    const langOfFile = new Map(
+      this.store.all('SELECT id, lang FROM files').map((f) => [f.id, f.lang])
+    );
+    const builtinsCache = new Map(); // lang -> builtins | null
+    const builtinsFor = (fileId) => {
+      const lang = langOfFile.get(fileId);
+      if (lang == null) return null;
+      let builtins = builtinsCache.get(lang);
+      if (builtins === undefined) {
+        builtins = this.registry?.packFor(lang)?.builtins ?? null;
+        builtinsCache.set(lang, builtins);
+      }
+      return builtins;
+    };
 
     const localVars = new Map();          // scopeId -> Set<varName>
     const moduleParams = new Map();       // moduleId -> Map<paramName, number[]> (lines of anonymous callback params)
@@ -980,10 +1102,10 @@ export class Resolver {
           if (directProp) {
             origin = directProp;
             startIdx = 2;
-            if (origin.externalId) return origin;
+            if (origin.externalId) return deriveExternal(origin, steps, 1, followLastReturn);
             if (steps[1].called && (steps.length > 2 || followLastReturn)) {
               origin = followReturn(origin, seen);
-              if (origin.externalId) return origin;
+              if (origin.externalId) return deriveExternal(origin, steps, 1, followLastReturn);
             }
             if (steps[1].indexed) return null;
           }
@@ -997,13 +1119,21 @@ export class Resolver {
       if (!origin) {
         origin = lookupVar(step0.name, fileId, srcId, line);
       }
+      if (!origin && step0.called && !step0.indexed
+        && builtinsFor(fileId)?.globals?.has(step0.name)) {
+        // `new Map()` / `new Set()` / `new Date()`: a declared runtime
+        // constructor produces a runtime value — provably not project code,
+        // and not an import either. Local bindings win first (a variable
+        // named `Map` shadows the constructor); this only fills the gap.
+        origin = { fileId, builtin: true };
+      }
       if (!origin) return null;
-      if (origin.externalId) return origin;
+      if (origin.externalId) return deriveExternal(origin, steps, 0, followLastReturn);
 
       if (startIdx === 1) {
         if (step0.called && (steps.length > 1 || followLastReturn)) {
           origin = followReturn(origin, seen);
-          if (origin.externalId) return origin;
+          if (origin.externalId) return deriveExternal(origin, steps, 0, followLastReturn);
         }
         if (step0.indexed) return null;
       }
@@ -1011,7 +1141,7 @@ export class Resolver {
       for (let i = startIdx; i < steps.length; i++) {
         const step = steps[i];
         const isLast = i === steps.length - 1;
-        if (origin.externalId) return origin;
+        if (origin.externalId) return deriveExternal(origin, steps, i - 1, followLastReturn);
 
         const targetFileId = origin.fileId;
         const targetNodeId = origin.nodeId;
@@ -1019,6 +1149,19 @@ export class Resolver {
 
         // An inline object-literal origin only exposes its declared top-level keys.
         if (origin.literalKeys && !origin.literalKeys.has(step.name)) {
+          return null;
+        }
+
+        // A runtime value (`[]`, `new Map()`, a string literal) exposes the
+        // runtime's own methods — those resolve EXACT in `_resolveExact`. But
+        // what one of those methods RETURNS is unknown (`Map#get` hands back
+        // whatever was stored, often a project object), so the chain stops
+        // here; a receiver that ends in such a call is still handled by the
+        // resolver's builtin-chain check. An array literal's element shape is
+        // the exception: it is visible in the symbol table (a `for..of` over
+        // `QUESTIONS` binds elements to the array node's children), so member
+        // lookup by nodeId below still applies for non-method names.
+        if (origin.builtin && builtinsFor(origin.fileId)?.methods?.has(step.name)) {
           return null;
         }
 
@@ -1064,11 +1207,11 @@ export class Resolver {
 
         if (!next) return null;
         origin = next;
-        if (origin.externalId) return origin;
+        if (origin.externalId) return deriveExternal(origin, steps, i, followLastReturn);
 
         if (step.called && (!isLast || followLastReturn)) {
           origin = followReturn(origin, seen);
-          if (origin.externalId) return origin;
+          if (origin.externalId) return deriveExternal(origin, steps, i, followLastReturn);
         }
         if (step.indexed) return null;
       }
@@ -1103,8 +1246,14 @@ export class Resolver {
     for (const [fnId, refs] of returnsByFn) {
       const items = [];
       for (const r of refs) {
-        const steps = parseReceiverSteps(r.receiver || r.name);
-        if (steps.length) items.push({ ref: r, steps });
+        const expr = r.receiver || r.name;
+        const steps = parseReceiverSteps(expr);
+        if (steps.length) {
+          items.push({ ref: r, steps, literalKind: null });
+        } else {
+          const literalKind = parseLiteralOriginKind(expr);
+          if (literalKind) items.push({ ref: r, steps: null, literalKind });
+        }
       }
       if (items.length) parsedReturns.set(fnId, items);
     }
@@ -1116,7 +1265,12 @@ export class Resolver {
         if (r.kind === 'bind') {
           const literalKeys = parseObjectLiteralKeys(r.receiver);
           if (literalKeys) {
-            parsedBinds.push({ ref: r, localVar: r.name, isPropBind: false, steps: null, literalKeys });
+            parsedBinds.push({ ref: r, localVar: r.name, isPropBind: false, steps: null, literalKeys, literalKind: null });
+            continue;
+          }
+          const literalKind = parseLiteralOriginKind(r.receiver);
+          if (literalKind) {
+            parsedBinds.push({ ref: r, localVar: r.name, isPropBind: false, steps: null, literalKeys: null, literalKind });
           }
         }
         continue;
@@ -1164,16 +1318,30 @@ export class Resolver {
       // (a) Return origins.
       for (const [fnId, items] of parsedReturns) {
         const origins = [];
-        for (const { ref, steps } of items) {
-          const origin = resolveSteps(steps, ref.file_id, ref.src_id, ref.line, { followLastReturn: true });
+        for (const { ref, steps, literalKind } of items) {
+          const origin = literalKind
+            ? {
+                fileId: ref.file_id,
+                nodeId: literalKind === 'array' ? ref.src_id : null,
+                fileIds: null,
+                builtin: true,
+              }
+            : resolveSteps(steps, ref.file_id, ref.src_id, ref.line, { followLastReturn: true });
           if (origin) origins.push(origin);
         }
         let next = null;
         if (origins.length) {
-          if (origins.every((o) => o.externalId != null)) {
-            next = { externalId: origins[0].externalId };
-          } else {
-            next = mergeConsensus(origins, symbols);
+          next = mergeConsensus(origins, symbols);
+          if (!next && origins.every((o) => o.externalId != null)) {
+            // Every candidate is an external, but they disagree: `openDatabase`
+            // hands back `DatabaseSync` or the `better-sqlite3` fallback, and
+            // there is no single origin to prove. The first in source order is
+            // the claim the graph carries — marked `derived`, because the value
+            // is provably a library product without being provably that
+            // library's own type. Handle calls on it (`db.prepare`, `db.exec`)
+            // still resolve EXACT to the named driver; value-method calls fall
+            // to the builtin guess instead of inheriting the driver's name.
+            next = { externalId: origins[0].externalId, derived: true };
           }
         }
         const prev = returnOrigin.get(fnId) ?? null;
@@ -1201,12 +1369,22 @@ export class Resolver {
         list.push(origin);
       };
 
-      for (const { ref, localVar, isPropBind, steps, literalKeys } of parsedBinds) {
+      for (const { ref, localVar, isPropBind, steps, literalKeys, literalKind } of parsedBinds) {
         const origin = literalKeys
           ? { fileId: ref.file_id, nodeId: ref.src_id, fileIds: null, literalKeys }
-          : resolveSteps(steps, ref.file_id, ref.src_id, ref.line, {
-              followLastReturn: !isPropBind,
-            });
+          : literalKind
+            ? {
+                // An array literal's own node is its element scope: a `for..of`
+                // over it binds elements to that node's children (`QUESTIONS#ask`).
+                // A string literal is a bare value with no members to expose.
+                fileId: ref.file_id,
+                nodeId: literalKind === 'array' ? ref.src_id : null,
+                fileIds: null,
+                builtin: true,
+              }
+            : resolveSteps(steps, ref.file_id, ref.src_id, ref.line, {
+                followLastReturn: !isPropBind,
+              });
         if (!origin) continue;
 
         if (!isPropBind) {
@@ -1306,21 +1484,27 @@ export class Resolver {
         });
         if (!calleeOrigin || calleeOrigin.externalId != null || calleeOrigin.nodeId == null) continue;
 
-        let calleeId = calleeOrigin.nodeId;
-        if (symbols.kindOf.get(calleeId) === 'class') {
-          calleeId = symbols.byParentName.get(`${calleeId}\0constructor`)
-            ?? symbols.byParentName.get(`${calleeId}\0__init__`)
-            ?? calleeId;
-        }
+        // `for (const q of QUESTIONS) q.ask(ctx)` calls every element's `ask`,
+        // but member lookup can only name the first. Feeding the argument to
+        // all same-named siblings keeps the other callbacks' parameters from
+        // silently losing their origin.
+        for (const target of symbols.siblingsOf.get(calleeOrigin.nodeId) ?? [calleeOrigin.nodeId]) {
+          let calleeId = target;
+          if (symbols.kindOf.get(calleeId) === 'class') {
+            calleeId = symbols.byParentName.get(`${calleeId}\0constructor`)
+              ?? symbols.byParentName.get(`${calleeId}\0__init__`)
+              ?? calleeId;
+          }
 
-        if (isOpt) {
-          if (!paramsSetOf.get(calleeId)?.has(key)) continue;
-          optClaimed.add(`${calleeId}\0${key}`);
-          resolvedCallArgs.push({ ref, calleeId, paramName: key, isOpt: true, valSteps });
-        } else {
-          const paramName = paramsOf.get(calleeId)?.[argIndex];
-          if (!paramName) continue;
-          resolvedCallArgs.push({ ref, calleeId, paramName, isOpt: false, valSteps });
+          if (isOpt) {
+            if (!paramsSetOf.get(calleeId)?.has(key)) continue;
+            optClaimed.add(`${calleeId}\0${key}`);
+            resolvedCallArgs.push({ ref, calleeId, paramName: key, isOpt: true, valSteps });
+          } else {
+            const paramName = paramsOf.get(calleeId)?.[argIndex];
+            if (!paramName) continue;
+            resolvedCallArgs.push({ ref, calleeId, paramName, isOpt: false, valSteps });
+          }
         }
       }
 
@@ -1462,7 +1646,91 @@ export class Resolver {
       { ecosystem: 'builtin', package: builtins.package ?? ref.lang },
       ref.name
     );
-    return { externalId: id, confidence: EXACT };
+    // A prototype-method match is a name match, and a name match only counts
+    // as proven while nothing contradicts it. This path is reached when the
+    // receiver could not be traced; if the project itself defines a method of
+    // this name (`ctx.store.get()` beside `Store#get`), the runtime is one
+    // candidate among several, and labelling it EXACT would be a silent guess.
+    // The target stays the builtin: pointing every untraced `m.get()` at
+    // `Store#get` would flood its callers with fake ones.
+    //
+    // One exception: a receiver that ends in a call to a runtime method
+    // (`x.split(',').map(...)`, `new Map().get(...)`) was produced by the
+    // runtime itself, so a further builtin method name on it is a chain of
+    // runtime calls, not a collision with project code.
+    const contested = isMethod && !isGlobalStatic
+      && this._projectMethods(ref.lang, symbols).has(ref.name)
+      && !this._builtinChained(ref.receiver, builtins);
+    return { externalId: id, confidence: contested ? INFERRED : EXACT };
+  }
+
+  /**
+   * True when `receiver` is the result of a runtime call: it ends in a call
+   * to a declared method (`arr.slice(0, 8)`, `x.split(',')`) or is a call to
+   * a declared global constructor (`new Map()`). Values like that carry the
+   * runtime's own methods; a builtin name on them is proven, not guessed.
+   */
+  _builtinChained(receiver, builtins) {
+    const steps = parseReceiverSteps(receiver);
+    if (steps.length) {
+      const last = steps[steps.length - 1];
+      if (!last.called) return false;
+      return Boolean(builtins.methods?.has(last.name))
+        || (steps.length === 1 && Boolean(builtins.globals?.has(last.name)));
+    }
+    // Not a pure member chain — it contains an operator (`x ?? y`, a ternary)
+    // — but the tail can still be a declared method call:
+    // `(process.env.PATHEXT ?? '...').split(';').filter(Boolean)`.
+    const parts = splitTopLevelMember(String(receiver ?? '').trim());
+    const last = parts[parts.length - 1]?.trim();
+    if (!last) return false;
+    const m = IDENT_RE.exec(last);
+    if (!m) return false;
+    const suffix = parseCallSuffix(last.slice(m[0].length));
+    return Boolean(suffix?.called && builtins.methods?.has(m[0]));
+  }
+
+  /**
+   * Resolve a member call on a value a library returned (a `derived` origin:
+   * `rows.slice()` where `rows = db.prepare(sql).all()`).
+   *
+   * The value is provably not project code, but its type is unknown. A name
+   * the runtime defines for *values* (`slice`, `replace`, `map`) is far more
+   * likely a runtime call on the returned data than a method of the library's
+   * object, so it goes to the builtin — as INFERRED, because the type itself
+   * is unproven. A handle name (`get`, `all`, `digest`) is the shape library
+   * objects expose (`stmt.all()`, `hash.digest()`), so the edge stays with the
+   * external the value came from, EXACT.
+   */
+  _resolveOnDerived(ref, origin) {
+    const builtins = this.registry?.packFor(ref.lang)?.builtins;
+    if (builtins?.valueMethods?.has(ref.name)) {
+      const id = this._externalId(
+        { ecosystem: 'builtin', package: builtins.package ?? ref.lang },
+        ref.name
+      );
+      return { externalId: id, confidence: INFERRED };
+    }
+    return { externalId: origin.externalId, confidence: EXACT };
+  }
+
+  /**
+   * Names of methods the project defines, across every language served by the
+   * same pack as `lang` (a .js file calls methods of .ts classes freely).
+   */
+  _projectMethods(lang, symbols) {
+    this._methodNames ??= new Map();
+    let names = this._methodNames.get(lang);
+    if (names) return names;
+    names = new Set();
+    if (!symbols?.methodNamesByLang) return names;
+    const pack = this.registry?.packFor(lang);
+    for (const [otherLang, set] of symbols.methodNamesByLang) {
+      if (otherLang !== lang && (!pack || this.registry.packFor(otherLang) !== pack)) continue;
+      for (const n of set) names.add(n);
+    }
+    this._methodNames.set(lang, names);
+    return names;
   }
 
   _buildBindings(importMeta = new Map()) {
@@ -1531,9 +1799,30 @@ export class Resolver {
         });
         if (receiverOrigin) {
           if (receiverOrigin.externalId) {
+            if (receiverOrigin.derived) return this._resolveOnDerived(ref, receiverOrigin);
             return { externalId: receiverOrigin.externalId, confidence: EXACT };
           }
-          if (receiverOrigin.fileId != null) {
+          if (receiverOrigin.builtin) {
+            // A provably runtime receiver: a declared method name is proven,
+            // not guessed — `results.push()` after `results = []` stays EXACT
+            // even though the project has an `IgnoreStack#push`.
+            const builtins = this.registry?.packFor(ref.lang)?.builtins;
+            if (builtins?.methods?.has(ref.name)) {
+              const id = this._externalId(
+                { ecosystem: 'builtin', package: builtins.package ?? ref.lang },
+                ref.name
+              );
+              return { externalId: id, confidence: EXACT };
+            }
+            // Otherwise the only members an array-literal origin can prove are
+            // the element methods indexed under its own node (`QUESTIONS#ask`).
+            if (receiverOrigin.nodeId != null) {
+              const directMember = symbols.byParentName.get(`${receiverOrigin.nodeId}\0${ref.name}`);
+              if (directMember) return { nodeId: directMember, confidence: EXACT };
+            }
+            receiverOrigin = null; // untypeable: behave as an untraced receiver
+          }
+          if (receiverOrigin && receiverOrigin.fileId != null) {
             if (receiverOrigin.literalKeys && !receiverOrigin.literalKeys.has(ref.name)) {
               receiverOrigin = null;
             } else {

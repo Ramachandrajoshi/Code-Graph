@@ -480,6 +480,36 @@ class App {
   assert.ok(tsBindProps.some((r) => r.name === 'registry=reg' && r.receiver === 'ctx'));
 });
 
+test('captures a for-of loop variable as @reference.bind, and never for..in', opts, async () => {
+  // `for (const q of QUESTIONS) q.ask(ctx)` is how callback arrays are driven.
+  // Without a bind for `q`, the loop variable has no origin, so the arguments
+  // flowing into `q.ask(ctx)` never reach the array's methods — the resolver
+  // silently loses every parameter of every sibling callback. `for..in` binds
+  // a KEY, not an element, so it must not be captured as an element bind.
+  const src = `
+function drive(QUESTIONS) {
+  for (const q of QUESTIONS) {
+    q.ask(ctx);
+  }
+  for (const key in map) {
+    use(key);
+  }
+}
+`;
+  for (const file of ['a.js', 'a.ts']) {
+    const { refs } = await parse(file, src);
+    const binds = refs.filter((r) => r.kind === 'bind');
+    assert.ok(
+      binds.some((r) => r.name === 'q' && r.receiver === 'QUESTIONS'),
+      `${file}: for-of must bind the loop variable to the iterable`
+    );
+    assert.ok(
+      !binds.some((r) => r.name === 'key' && r.receiver === 'map'),
+      `${file}: for..in must not bind the loop variable to the object`
+    );
+  }
+});
+
 test('captures @reference.param in source order for JS and TS', opts, async () => {
   // Positional argument flow (arg0/arg1/arg2 -> param) depends on parameters
   // staying in exact source order even when plain, default, rest, and

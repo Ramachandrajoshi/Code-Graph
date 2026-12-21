@@ -156,19 +156,24 @@ function renderCallers(store, node, args, lines) {
 }
 
 function renderCallees(store, node, args, lines) {
-  const { internal, external } = callees(store, node.id, { limit: args.limit ?? 50 });
+  const { internal, external } = callees(store, node.id, {
+    limit: args.limit ?? 50,
+    minConfidence: args.exact ? 'EXACT' : null,
+  });
 
   lines.push(`${node.qname} calls:`);
   lines.push('');
   for (const r of internal) {
-    lines.push(`${confMark(r.confidence)} ${displayName(r)}  ${r.path}:${r.start_line}`);
+    const times = r.sites > 1 ? ` (${r.sites}x)` : '';
+    lines.push(`${confMark(r.confidence)} ${displayName(r)}  ${r.path}:${r.start_line}${times}`);
   }
   if (external.length) {
     lines.push('');
     lines.push('external:');
     for (const r of external) {
       const sym = r.symbol ? `.${r.symbol}` : '';
-      lines.push(`  ${r.package}${sym}  (${r.ecosystem})`);
+      const times = r.sites > 1 ? ` (${r.sites}x)` : '';
+      lines.push(`  ${r.package}${sym}  (${r.ecosystem})${times}`);
     }
   }
   if (!internal.length && !external.length) lines.push('  (calls nothing this index knows about)');
@@ -245,19 +250,24 @@ function renderExplore(store, node, args, lines) {
   }
 
   lines.push('');
-  const { internal, external } = callees(store, node.id, { limit: args.limit ?? 30 });
+  const { internal, external } = callees(store, node.id, {
+    limit: args.limit ?? 30,
+    minConfidence: args.exact ? 'EXACT' : null,
+  });
   lines.push(`calls (top-down, ${d.callees}):`);
   if (!internal.length && !external.length) {
     lines.push('  (calls nothing this index knows about)');
   } else {
     for (const r of internal) {
-      lines.push(`${confMark(r.confidence)} ${displayName(r)}  ${r.path}:${r.start_line}-${r.end_line}`);
+      const times = r.sites > 1 ? ` (${r.sites}x)` : '';
+      lines.push(`${confMark(r.confidence)} ${displayName(r)}  ${r.path}:${r.start_line}-${r.end_line}${times}`);
     }
     if (external.length) {
       lines.push('  external:');
       for (const r of external) {
         const sym = r.symbol ? `.${r.symbol}` : '';
-        lines.push(`    ${r.package}${sym}  (${r.ecosystem})`);
+        const times = r.sites > 1 ? ` (${r.sites}x)` : '';
+        lines.push(`    ${r.package}${sym}  (${r.ecosystem})${times}`);
       }
     }
   }

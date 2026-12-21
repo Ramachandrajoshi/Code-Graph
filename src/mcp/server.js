@@ -258,7 +258,7 @@ function toolGraph(store, config, args, ledger) {
   let destAmbiguity = null;
 
   if (direction === 'callers') {
-    const rows = callers(store, node.id, { limit: 60, minConfidence: args.exact ? 'EXACT' : null });
+    const rows = callers(store, node.id, { limit: args.limit ?? 60, minConfidence: args.exact ? 'EXACT' : null });
     const d = degree(store, node.id);
     lines.push(`${displayName(node)}  ${node.path}:${node.start_line}`, `callers: ${d.callers}  callees: ${d.callees}`, '');
     if (!rows.length) lines.push('(no callers — entry point, dead code, or called dynamically)');
@@ -266,22 +266,26 @@ function toolGraph(store, config, args, ledger) {
       lines.push(`${formatConfidence(r.confidence)} ${displayName(r)}  ${r.path}:${r.line}${r.sites > 1 ? ` (${r.sites}x)` : ''}`);
     }
   } else if (direction === 'callees') {
-    const { internal, external } = callees(store, node.id, { limit: 60 });
+    const { internal, external } = callees(store, node.id, { limit: args.limit ?? 60, minConfidence: args.exact ? 'EXACT' : null });
     lines.push(`${node.qname} calls:`, '');
-    for (const r of internal) lines.push(`${formatConfidence(r.confidence)} ${displayName(r)}  ${r.path}:${r.start_line}`);
+    for (const r of internal) {
+      lines.push(`${formatConfidence(r.confidence)} ${displayName(r)}  ${r.path}:${r.start_line}${r.sites > 1 ? ` (${r.sites}x)` : ''}`);
+    }
     if (external.length) {
       lines.push('', 'external:');
-      for (const r of external) lines.push(`  ${r.package}${r.symbol ? '.' + r.symbol : ''} (${r.ecosystem})`);
+      for (const r of external) {
+        lines.push(`  ${r.package}${r.symbol ? '.' + r.symbol : ''} (${r.ecosystem})${r.sites > 1 ? ` (${r.sites}x)` : ''}`);
+      }
     }
     if (!internal.length && !external.length) lines.push('(calls nothing this index knows about)');
   } else if (direction === 'importers') {
     const file = store.get('SELECT * FROM files WHERE id = ?', node.file_id);
-    const rows = importers(store, file.id);
+    const rows = importers(store, file.id, { limit: args.limit ?? 100 });
     lines.push(`files importing ${file.path}:`, '');
     if (!rows.length) lines.push('(nothing imports this file)');
     for (const r of rows) lines.push(`  ${r.path}:${r.line}  ${r.symbol ?? r.spec}`);
   } else if (direction === 'impact') {
-    const result = impact(store, node.id, { depth: args.depth ?? 3, limit: 200, minConfidence: args.exact ? 'EXACT' : null });
+    const result = impact(store, node.id, { depth: args.depth ?? 3, limit: args.limit ?? 200, minConfidence: args.exact ? 'EXACT' : null });
     lines.push(`impact of changing ${node.qname}: ${result.nodes.length} symbols`, '');
     let d = 0;
     for (const r of result.nodes) {
@@ -317,13 +321,17 @@ function toolGraph(store, config, args, ledger) {
       lines.push(`${formatConfidence(r.confidence)} ${displayName(r)}  ${r.path}:${r.start_line}-${r.end_line}${r.sites > 1 ? ` (${r.sites}x)` : ''}`);
     }
 
-    const { internal, external } = callees(store, node.id, { limit: args.limit ?? 30 });
+    const { internal, external } = callees(store, node.id, { limit: args.limit ?? 30, minConfidence: args.exact ? 'EXACT' : null });
     lines.push('', `calls (top-down, ${d.callees}):`);
     if (!internal.length && !external.length) lines.push('  (calls nothing this index knows about)');
-    for (const r of internal) lines.push(`${formatConfidence(r.confidence)} ${displayName(r)}  ${r.path}:${r.start_line}-${r.end_line}`);
+    for (const r of internal) {
+      lines.push(`${formatConfidence(r.confidence)} ${displayName(r)}  ${r.path}:${r.start_line}-${r.end_line}${r.sites > 1 ? ` (${r.sites}x)` : ''}`);
+    }
     if (external.length) {
       lines.push('  external:');
-      for (const r of external) lines.push(`    ${r.package}${r.symbol ? '.' + r.symbol : ''} (${r.ecosystem})`);
+      for (const r of external) {
+        lines.push(`    ${r.package}${r.symbol ? '.' + r.symbol : ''} (${r.ecosystem})${r.sites > 1 ? ` (${r.sites}x)` : ''}`);
+      }
     }
   } else {
     return errorResult(`Unknown direction '${direction}'. Use callers, callees, importers, impact, path, or explore.`);

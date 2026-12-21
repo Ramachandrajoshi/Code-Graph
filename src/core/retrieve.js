@@ -166,10 +166,11 @@ function oneLine(doc) {
  * running `ls` five times and reading three files to orient itself.
  */
 export function outlineDir(store, prefix, { depth = 1, budget = 0 } = {}) {
-  const like = prefix ? `${prefix}/%` : '%';
+  const esc = prefix ? prefix.replace(/[\\%_]/g, (c) => `\\${c}`) : '';
+  const like = prefix ? `${esc}/%` : '%';
   const files = store.all(
     `SELECT path, lang, loc, tok, parsed, subproject, skip_reason FROM files
-      WHERE path LIKE ? ORDER BY path`,
+      WHERE path LIKE ? ESCAPE '\\' ORDER BY path`,
     like
   );
 
@@ -239,8 +240,9 @@ export function outlineDir(store, prefix, { depth = 1, budget = 0 } = {}) {
 
 /**
  * Find a symbol by name or qualified name.
- * Exact qname first, then exact name, then a suffix match on qname, so that
- * `LoginService#login` and `login` both resolve without ambiguity games.
+ * Exact qname first, then exact name, then a suffix match on qname (accepting
+ * `.` or `::` wherever `#` separates members, so `Store.open` resolves
+ * `Store#open`), and only if no exact suffix exists, a prefix match.
  */
 export function findSymbol(store, query, { limit = 10 } = {}) {
   // `n.id` is the deterministic tiebreak on every branch (MCP spec: stable
@@ -271,39 +273,81 @@ export function findSymbol(store, query, { limit = 10 } = {}) {
   const hasQualifier = hasSymbolSep || query.includes('.') || query.includes('/');
   if (!hasQualifier) return [];
 
-  // Match only at qualifier boundaries so `Client#connect` matches
-  // `src/net/client.js::Client#connect` without matching `MyClient#connect`,
-  // and rank exact suffix matches ahead of prefix matches like
-  // `Client#connectAsync`. Module nodes are excluded unless the query has no
-  // symbol separator (`::` / `#`) and matches a file path.
-  const like = query.replace(/[\\%_]/g, (c) => `\\${c}`);
-  const sufColon = `%::${like}`;
-  const sufHash = `%#${like}`;
-  const sufDot = `%.${like}`;
-  const sufSlash = `%/${like}`;
-  const preColon = `%::${like}%`;
-  const preHash = `%#${like}%`;
+  // Build separator-normalized variants so `Store.open` or `src/a.js::Store.open`
+  // matches `src/a.js::Store#open` (and `Store::open` matches `Store#open`).
+  // Never rewrite `.` inside a file-path segment (before `::` or when `/` is present).
+  const variants = new Set([query]);
+  const sepIdx = query.indexOf('::');
+  if (sepIdx !== -1) {
+    const filePart = query.slice(0, sepIdx);
+    const symPart = query.slice(sepIdx + 2);
+    if (symPart.includes('.')) {
+      const alt = `${filePart}::${symPart.replace(/\./g, '#')}`;
+      variants.add(alt);
+      const exactAlt = store.all(
+        `SELECT n.*, f.path FROM nodes n JOIN files f ON f.id = n.file_id
+          WHERE n.qname = ? ORDER BY n.rank DESC, n.id LIMIT ?`,
+        alt, limit
+      );
+      if (exactAlt.length) return exactAlt;
+    }
+    if (!filePart.includes('/')) {
+      variants.add(query.replace(/::/g, '#'));
+    }
+  } else if (!query.includes('/')) {
+    if (query.includes('.')) variants.add(query.replace(/\./g, '#'));
+    if (query.includes('#')) variants.add(query.replace(/#/g, '.'));
+  }
+
+  const escapeLike = (s) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
+  const varList = [...variants];
+
+  // Phase 1: exact boundary-anchored suffix matches (`%::q`, `%#q`, `%.q`, `%/q`).
+  // Returning here before trying prefix matches (`%::q%`) ensures an unambiguous
+  // qualified lookup like `Store#open` never drags in child fields (`Store#open#recursive`)
+  // or nested helpers (`Indexer#run.dispatch`) as spurious ambiguity candidates.
+  const suffixClauses = [];
+  const suffixParams = [];
+  for (const v of varList) {
+    const like = escapeLike(v);
+    suffixClauses.push(
+      `n.qname LIKE ? ESCAPE '\\'`,
+      `n.qname LIKE ? ESCAPE '\\'`,
+      `n.qname LIKE ? ESCAPE '\\'`,
+      `n.qname LIKE ? ESCAPE '\\'`
+    );
+    suffixParams.push(`%::${like}`, `%#${like}`, `%.${like}`, `%/${like}`);
+  }
+  const modClause = `(n.kind != 'module' OR (? = 0 AND (f.path = ? OR f.path LIKE ? ESCAPE '\\')))`;
+  const modParams = [hasSymbolSep ? 1 : 0, query, `%/${escapeLike(query)}`];
+
+  const exactSuffix = store.all(
+    `SELECT n.*, f.path FROM nodes n JOIN files f ON f.id = n.file_id
+      WHERE (${suffixClauses.join(' OR ')})
+        AND ${modClause}
+      ORDER BY n.rank DESC, n.id LIMIT ?`,
+    ...suffixParams, ...modParams, limit
+  );
+  if (exactSuffix.length) return exactSuffix;
+
+  // Phase 2: boundary-anchored prefix matches (e.g. `Client#conn` -> `Client#connect`).
+  const prefixClauses = [];
+  const prefixParams = [];
+  for (const v of varList) {
+    const like = escapeLike(v);
+    prefixClauses.push(
+      `n.qname LIKE ? ESCAPE '\\'`,
+      `n.qname LIKE ? ESCAPE '\\'`,
+      `n.qname LIKE ? ESCAPE '\\'`
+    );
+    prefixParams.push(`%::${like}%`, `%#${like}%`, `%.${like}%`);
+  }
   return store.all(
     `SELECT n.*, f.path FROM nodes n JOIN files f ON f.id = n.file_id
-      WHERE (
-        n.qname LIKE ? ESCAPE '\\'
-        OR n.qname LIKE ? ESCAPE '\\'
-        OR n.qname LIKE ? ESCAPE '\\'
-        OR n.qname LIKE ? ESCAPE '\\'
-        OR n.qname LIKE ? ESCAPE '\\'
-        OR n.qname LIKE ? ESCAPE '\\'
-      )
-      AND (n.kind != 'module' OR (? = 0 AND (f.path = ? OR f.path LIKE ? ESCAPE '\\')))
-      ORDER BY (
-        n.qname LIKE ? ESCAPE '\\'
-        OR n.qname LIKE ? ESCAPE '\\'
-        OR n.qname LIKE ? ESCAPE '\\'
-        OR n.qname LIKE ? ESCAPE '\\'
-      ) DESC, n.rank DESC, n.id LIMIT ?`,
-    sufColon, sufHash, sufDot, sufSlash, preColon, preHash,
-    hasSymbolSep ? 1 : 0, query, sufSlash,
-    sufColon, sufHash, sufDot, sufSlash,
-    limit
+      WHERE (${prefixClauses.join(' OR ')})
+        AND ${modClause}
+      ORDER BY n.rank DESC, n.id LIMIT ?`,
+    ...prefixParams, ...modParams, limit
   );
 }
 

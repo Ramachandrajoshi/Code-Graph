@@ -34,6 +34,27 @@ repository:
 | Read one function | ~50-200 tokens |
 | Everything affected by changing a symbol | ~100-3k tokens, depending on reach |
 
+### End-to-end workflows (7 realistic tasks, 14 tool calls)
+
+Measured on this repository itself (137 files, ~440k tokens of source),
+comparing `cgraph` (`map`/`find` output + targeted `start-end` line reads)
+against two explicit non-cgraph baselines: a disciplined agent using `grep` +
+targeted window reads (**smart**) and a typical agent using `ls`/`grep` +
+whole-file reads (**full-file**). The net row also charges the permanent MCP
+tool-schema tax (~1,231 tokens/turn for `map` + `find`) across all 14 calls:
+
+| Workflow | cgraph (output + line reads) | Smart no-cgraph | Full-file no-cgraph | Savings vs. smart | Savings vs. full |
+|---|---:|---:|---:|---:|---:|
+| A. Explore repo & locate search ranking | 3,343 | 5,726 | 15,891 | 42% | 79% |
+| B. Navigate 2,000-line `resolve.js` -> `_resolveInferred` | 1,972 | 6,144 | 27,823 | 68% | 93% |
+| C. Impact analysis before editing `fitToBudget` | 663 | 5,223 | 26,626 | 87% | 98% |
+| D. Find all 20 callers of `Store#open` | 301 | 1,155 | 17,057 | 74% | 98% |
+| E. Trace literal `"no-queries"` to enclosing function | 828 | 1,172 | 14,884 | 29% | 94% |
+| F. Explore callers & callees of `search()` | 536 | 4,974 | 17,181 | 89% | 97% |
+| G. Locate & read LSP upgrade logic | 638 | 6,424 | 8,830 | 90% | 93% |
+| **Subtotal (retrieval + reads only)** | **8,281** | **30,818** | **128,292** | **73%** | **94%** |
+| **Net total (+ 1,231 tok/turn MCP schema x 14 turns)** | **25,515** | **30,818** | **128,292** | **17%** | **80%** |
+
 Every response reports its own token count, and `--budget` caps it. Whether that
 beats your current workflow is a question about your workflow — measure it on
 your own repository rather than trusting a headline from mine.
@@ -624,7 +645,7 @@ changes to core and is documented step by step in
 git clone https://github.com/Ramachandrajoshi/Code-Graph.git
 cd Code-Graph
 npm install
-npm test          # 531 tests
+npm test          # 629 tests
 npm run bench     # response sizes (regression guard)
 ```
 

@@ -1197,3 +1197,62 @@ test('find and map treat budget: 0 as unlimited, not zero lines', opts, async ()
     assert.ok(!/more \(raise budget\)/.test(mapSymRes.content[0].text), 'no truncation under budget: 0');
   } finally { fx.cleanup(); }
 });
+
+test('map callees and explore deduplicate repeated calls and honor exact and limit', opts, async () => {
+  // Why it matters: repeated calls to the same helper or builtin previously
+  // produced duplicate lines in callees/explore, and `exact: true` / `limit`
+  // were silently ignored on callees.
+  const fx = await buildFixture({
+    'package.json': '{"name":"dedup"}',
+    'src/lib.js': 'export function helper() { return 1; }\n',
+    'src/other.js': 'export function unimported() { return 2; }\n',
+    'src/app.js': [
+      "import { helper } from './lib.js';",
+      'export function entry(arr) {',
+      '  helper(); helper(); helper();',
+      '  arr.push(1); arr.push(2);',
+      '  return unimported();',
+      '}',
+      '',
+    ].join('\n'),
+  });
+  try {
+    const cal = (await toolCall(fx.root, 'map', { symbol: 'entry', direction: 'callees' })).content[0].text;
+    assert.equal(cal.match(/helper\s+src\/lib\.js/g)?.length, 1, 'internal callee appears once');
+    assert.match(cal, /helper\s+src\/lib\.js:1 \(3x\)/, 'internal call count shown');
+    assert.equal(cal.match(/javascript\.push/g)?.length, 1, 'external callee appears once');
+    assert.match(cal, /javascript\.push \(builtin\) \(2x\)/, 'external call count shown');
+    assert.match(cal, /! unimported/, 'inferred callee shown without exact');
+
+    const calExact = (await toolCall(fx.root, 'map', { symbol: 'entry', direction: 'callees', exact: true })).content[0].text;
+    assert.ok(!/unimported/.test(calExact), 'exact: true hides inferred callees');
+
+    const expExact = (await toolCall(fx.root, 'map', { symbol: 'entry', direction: 'explore', exact: true })).content[0].text;
+    assert.ok(!/unimported/.test(expExact), 'explore with exact: true hides inferred callees');
+    assert.match(expExact, /helper\s+src\/lib\.js:1-1 \(3x\)/);
+  } finally { fx.cleanup(); }
+});
+
+test('map accepts Class.method dot notation and avoids spurious child-field ambiguity', opts, async () => {
+  // Why it matters: calling `map(symbol="Store.open")` previously failed with
+  // "No symbol named 'Store.open'", and `map(symbol="Store#open")` emitted a
+  // bogus ambiguity warning listing local object-literal fields inside open().
+  const fx = await buildFixture({
+    'package.json': '{"name":"dot"}',
+    'src/store.js': [
+      'export class Store {',
+      '  static open(dir) {',
+      '    return mkdir(dir, { recursive: true });',
+      '  }',
+      '}',
+      'export function boot() { return Store.open("/tmp"); }',
+      '',
+    ].join('\n'),
+  });
+  try {
+    const dotRes = await toolCall(fx.root, 'map', { symbol: 'Store.open', direction: 'callers' });
+    assert.ok(!dotRes.isError, `Store.open must resolve; got: ${dotRes.content[0].text}`);
+    assert.match(dotRes.content[0].text, /boot/);
+    assert.ok(!/other symbol matching/.test(dotRes.content[0].text), 'must not report child field as ambiguity');
+  } finally { fx.cleanup(); }
+});

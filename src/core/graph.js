@@ -45,26 +45,36 @@ export function callers(store, nodeId, { limit = 50, minConfidence = null } = {}
   );
 }
 
-/** What this symbol calls. */
-export function callees(store, nodeId, { limit = 50 } = {}) {
+/** What this symbol calls, grouped by target like `callers`. */
+export function callees(store, nodeId, { limit = 50, minConfidence = null } = {}) {
+  const filter = minConfidence === 'EXACT' ? "AND e.confidence = 'EXACT'" : '';
+  // Grouped by callee, not by call site: repeating `arr.push()` 25 times in a
+  // function previously spent 25 lines and ate half the LIMIT before reaching
+  // real callees. MAX(e.confidence) keeps the weakest-link guarantee ('I' > 'E')
+  // so one INFERRED site is never laundered behind an EXACT one.
   const internal = store.all(
-    `SELECT DISTINCT n.id, n.qname, n.kind, n.start_line, n.end_line, n.rank,
-            f.path, e.confidence, e.kind AS edge_kind, e.line
+    `SELECT n.id, n.qname, n.kind, n.start_line, n.end_line, n.rank, f.path,
+            MIN(e.line) AS line, COUNT(*) AS sites,
+            MAX(e.confidence) AS confidence, MIN(e.kind) AS edge_kind
        FROM edges e
        JOIN nodes n ON n.id = e.dst_id
        JOIN files f ON f.id = n.file_id
-      WHERE e.src_id = ?
-      ORDER BY e.line, n.id
+      WHERE e.src_id = ? ${filter}
+      GROUP BY n.id
+      ORDER BY MIN(e.line), n.id
       LIMIT ?`,
-   nodeId, limit
- );
+    nodeId, limit
+  );
 
- const external = store.all(
-   `SELECT DISTINCT x.package, x.symbol, x.ecosystem, e.confidence, e.line
-      FROM edges e JOIN externals x ON x.id = e.ext_id
-     WHERE e.src_id = ?
-     ORDER BY e.line, x.id
-     LIMIT ?`,
+  const external = store.all(
+    `SELECT x.package, x.symbol, x.ecosystem,
+            MIN(e.line) AS line, COUNT(*) AS sites,
+            MAX(e.confidence) AS confidence
+       FROM edges e JOIN externals x ON x.id = e.ext_id
+      WHERE e.src_id = ? ${filter}
+      GROUP BY x.id
+      ORDER BY MIN(e.line), x.id
+      LIMIT ?`,
     nodeId, limit
   );
 

@@ -703,3 +703,140 @@ test('common-word partial query still surfaces name-part functions over hundreds
     assert.equal(hits[0].node.name, 'outlineFile', 'name-part match must not be evicted by body hits');
   } finally { store.close(); }
 });
+
+test('callees groups duplicate internal and external calls and honors minConfidence', opts, async () => {
+  // Why it matters: callees() previously returned one row per call site (so
+  // calling arr.push() 25 times emitted 25 duplicate lines and starved LIMIT),
+  // and silently ignored minConfidence: 'EXACT' on both MCP and CLI paths.
+  const fx = await buildFixture({
+    'package.json': '{"name":"t"}',
+    'src/lib.js': 'export function local() { return 1; }\n',
+    'src/other.js': 'export function guessed() { return 2; }\n',
+    'src/a.js': [
+      "import { local } from './lib.js';",
+      'export function run(arr) {',
+      '  local(); local(); local();',
+      '  arr.push(1); arr.push(2); arr.push(3);',
+      '  return guessed();',
+      '}',
+      '',
+    ].join('\n'),
+  });
+  try {
+    const fn = fx.node('run');
+    const all = callees(fx.store, fn.id);
+    const localRows = all.internal.filter((r) => r.qname.includes('local'));
+    assert.equal(localRows.length, 1, 'repeated internal calls collapse into one row');
+    assert.equal(localRows[0].sites, 3, 'call-site count is preserved');
+    assert.equal(localRows[0].confidence, 'EXACT');
+
+    const pushRows = all.external.filter((r) => r.symbol === 'push');
+    assert.equal(pushRows.length, 1, 'repeated external/builtin calls collapse into one row');
+    assert.equal(pushRows[0].sites, 3, 'external call-site count is preserved');
+
+    assert.ok(
+      all.internal.some((r) => r.qname.includes('guessed') && r.confidence === 'INFERRED'),
+      'unimported call is present as INFERRED without exact filter'
+    );
+
+    const exactOnly = callees(fx.store, fn.id, { minConfidence: 'EXACT' });
+    assert.ok(
+      !exactOnly.internal.some((r) => r.qname.includes('guessed')),
+      'minConfidence: EXACT must filter out INFERRED callees'
+    );
+    assert.ok(exactOnly.internal.some((r) => r.qname.includes('local')));
+  } finally { fx.cleanup(); }
+});
+
+test('dot-qualified search boosts Class#method and suggests qualified near-misses', opts, async () => {
+  // Why it matters: JS/TS/Python/Java developers naturally query `Store.open`
+  // instead of `Store#open`. Previously `scoreNode` only checked literal `.includes`,
+  // which penalized `Store#open` by 0.6x instead of boosting by 3x, and
+  // `suggestSymbols` checked trigrams of the full string against bare `n.name`,
+  // returning nothing for qualified typos like `Store.opn`.
+  const fx = await buildFixture({
+    'package.json': '{"name":"t"}',
+    'src/store.js': [
+      'export function openProject() { return 1; }',
+      'export function openDatabase() { return 2; }',
+      'export class Store {',
+      '  static open(file) { return file; }',
+      '  close() {}',
+      '}',
+      '',
+    ].join('\n'),
+  });
+  try {
+    const hits = search(fx.store, 'Store.open');
+    assert.equal(hits[0].node.qname, 'src/store.js::Store#open', 'Store.open must rank Store#open first');
+
+    const sugs = suggestSymbols(fx.store, 'Store.clos');
+    assert.ok(sugs.some((s) => s.qname === 'src/store.js::Store#close'),
+      `qualified typo should suggest Store#close; got ${JSON.stringify(sugs)}`);
+  } finally { fx.cleanup(); }
+});
+
+test('a nonexistent compound identifier does not flood bogus partial matches', opts, async () => {
+  // Why it matters: splitting a single nonexistent identifier like
+  // `not_found_anywhere_12345` or `handleFakeNonexistentRequest` previously ran
+  // an OR query across function bodies and returned dozens of unrelated symbols
+  // matching a single common word ("found" or "handle"), which also blocked
+  // find()'s literal text fallback and suggestion message.
+  const fx = await buildFixture({
+    'package.json': '{"name":"t"}',
+    'src/server.js': [
+      'export function handleLine(line) { return line ? "found" : "not found"; }',
+      'export function requestHandler(req) { return handleLine(req); }',
+      '',
+    ].join('\n'),
+  });
+  try {
+    assert.equal(search(fx.store, 'not_found_anywhere_12345').length, 0);
+    assert.equal(search(fx.store, 'handleFakeNonexistentRequest').length, 0);
+  } finally { fx.cleanup(); }
+});
+
+test('file-path query ranks symbols in that file above unrelated same-named symbols', opts, async () => {
+  // Why it matters: querying `src/core/rank.js` previously treated `.js` as the
+  // leaf member name and let a symbol named `rank` in another file outrank the
+  // actual symbols defined inside `src/core/rank.js`.
+  const fx = await buildFixture({
+    'package.json': '{"name":"t"}',
+    'src/core/extract.js': 'export function rank(x) { return x; }\n',
+    'src/core/rank.js': 'export function computeRanks(store) { return store; }\n',
+  });
+  try {
+    const hits = search(fx.store, 'src/core/rank.js');
+    assert.equal(hits[0].node.path, 'src/core/rank.js',
+      `expected symbol from src/core/rank.js first; got ${hits[0]?.node.qname}`);
+  } finally { fx.cleanup(); }
+});
+
+test('function-scoped object keys and test callbacks do not outrank production symbols', opts, async () => {
+  // Why it matters: inline object literals like `{ jsonrpc: "2.0" }` inside a
+  // method and `{ resolve: (v) => v }` inside a test previously ranked above
+  // the enclosing class and production functions.
+  const fx = await buildFixture({
+    'package.json': '{"name":"t"}',
+    'src/mcp/protocol.js': [
+      'export class StdioServer {',
+      '  handleLine(id) {',
+      "    if (!id) return { jsonrpc: '2.0', error: -1 };",
+      "    return { jsonrpc: '2.0', id };",
+      '  }',
+      '}',
+      '',
+    ].join('\n'),
+    'src/core/resolve.js': 'export function resolveGrammar(name) { return name; }\n',
+    'test/embed.test.js': 'const mock = { resolve: (v) => v };\n',
+  });
+  try {
+    const rpcHits = search(fx.store, 'stdio json rpc protocol');
+    assert.notEqual(rpcHits[0].node.kind, 'field',
+      `inline object key must not outrank class/method; got ${rpcHits[0]?.node.qname}`);
+
+    const resHits = search(fx.store, 'resolve');
+    assert.equal(resHits[0].node.path, 'src/core/resolve.js',
+      `production function must outrank test object-literal callback; got ${resHits[0]?.node.qname}`);
+  } finally { fx.cleanup(); }
+});

@@ -83,8 +83,14 @@ const STOP = new Set((
 /** Parent kinds whose `field` children are real type members, not object-literal keys. */
 const TYPE_PARENT = new Set(['class', 'interface', 'type', 'enum']);
 
+/** Parent kinds representing executable bodies where object-literal keys are ephemeral data. */
+const BODY_PARENT = new Set(['function', 'method']);
+
 /** Paths whose symbols are examples of use rather than the thing itself. */
 const SECONDARY_PATH = /(^|\/)(tests?|__tests__|specs?|__mocks__|mocks?|fixtures?|examples?|samples?|bench(marks?)?)\/|[._-](test|spec)\.[^/]+$|_test\.[^/]+$/i;
+
+/** Normalize member-qualifier separators (`::`, `#`, `.`) so `Store.open` matches `Store#open`. */
+const normQualifier = (s) => s.toLowerCase().replace(/::|[#.]/g, '#');
 
 /**
  * @param {object} store
@@ -119,6 +125,7 @@ export function search(store, query, opts = {}) {
   };
 
   propose(exactMatches(store, plan), 'exact');
+  if (plan.pathQuery) propose(pathSymbolMatches(store, plan.pathQuery), 'path');
   if (store.hasFts5) {
     propose(ftsNameMatches(store, plan), 'text');
     propose(ftsMatches(store, plan, 'AND'), 'text');
@@ -260,12 +267,21 @@ function analyze(store, q) {
     return { raw, stem: st, idf: inverseFrequency(store, st, total) };
   });
 
+  // Detect a file-path query like `src/core/rank.js` (contains a path
+  // separator and no `::`/`#` member qualifier after it) so we rank symbols in
+  // that file first instead of treating the file extension as a member name.
+  const normPath = single ? q.replace(/\\/g, '/').replace(/^\.\//, '') : '';
+  const pathQuery = single && normPath.includes('/') && !/[#:]/.test(normPath)
+    ? normPath.toLowerCase()
+    : null;
+
   // `Class#method`, `ns.fn`, `path/to/file.js::fn`: the last segment is the
   // name being asked for and the rest says which one.
-  const segments = single ? q.split(/::|[#./\\]/).filter(Boolean) : [];
+  const segments = single && !pathQuery ? q.split(/::|[#./\\]/).filter(Boolean) : [];
   const leaf = segments.length > 1 ? segments[segments.length - 1] : null;
+  const qualNorm = leaf ? normQualifier(q) : null;
 
-  return { q, lower: q.toLowerCase(), single, terms, leaf };
+  return { q, lower: q.toLowerCase(), single, terms, leaf, qualNorm, pathQuery };
 }
 
 /**
@@ -361,12 +377,32 @@ function scoreNode(node, plan, bodyHits) {
     // Squared: matching two of four query words is not half as good as
     // matching all four, it is a different and much weaker answer.
     const coverage = matchedWeight / weight;
-    score = (sum / weight) * coverage * coverage;
 
-    // A name the query accounts for completely is a better answer than a
-    // longer name that merely contains it: `login` over `handleLoginRequest`.
-    if (inName && nameParts.length) {
-      score *= 0.75 + 0.25 * Math.min(1, inName / nameParts.length);
+    // A single compound identifier that does not exist (e.g. a misspelled or
+    // dynamically-defined camelCase/snake_case name) splits into several words;
+    // matching only a small share in random function bodies or names is
+    // coincidence, not a hit — and returning those coincidences blocks literal
+    // text fallback and typo suggestions.
+    if (plan.single && plan.terms.length > 1 && !plan.pathQuery) {
+      const minCov = inName > 0 ? (plan.terms.length >= 3 ? 0.5 : 0.35) : 0.7;
+      if (coverage < minCov) {
+        const share = trigramShare(plan.lower, nameLower);
+        if (share < 0.5) return 0;
+        score = FIELD.body * share;
+      } else {
+        score = (sum / weight) * coverage * coverage;
+        if (inName && nameParts.length) {
+          score *= 0.75 + 0.25 * Math.min(1, inName / nameParts.length);
+        }
+      }
+    } else {
+      score = (sum / weight) * coverage * coverage;
+
+      // A name the query accounts for completely is a better answer than a
+      // longer name that merely contains it: `login` over `handleLoginRequest`.
+      if (inName && nameParts.length) {
+        score *= 0.75 + 0.25 * Math.min(1, inName / nameParts.length);
+      }
     }
   } else {
     // Proposed only by trigram overlap: a fragment or a misspelling. Worth
@@ -376,15 +412,27 @@ function scoreNode(node, plan, bodyHits) {
     score = FIELD.body * share;
   }
 
+  if (plan.pathQuery) {
+    const nodePath = (node.path ?? '').toLowerCase();
+    if (nodePath === plan.pathQuery || nodePath.endsWith('/' + plan.pathQuery)) {
+      score = Math.max(score, FIELD.nameExact);
+    }
+  }
+
   if (plan.single) {
     if (name === plan.q) score *= 1.5;
     else if (nameLower === plan.lower) score *= 1.3;
     else if (nameLower.startsWith(plan.lower)) score *= 1.1;
 
-    // `Class#method`: the name matched the last segment; the qualified name
-    // has to carry the rest, or this is a different symbol of the same name.
+    // `Class#method` / `Class.method`: the name matched the last segment; the
+    // qualified name has to carry the rest at a qualifier boundary (accepting
+    // `.` / `::` / `#` interchangeably), or this is a different symbol.
     if (plan.leaf && nameLower === plan.leaf.toLowerCase()) {
-      score *= node.qname.toLowerCase().includes(plan.lower) ? 3 : 0.6;
+      const qNorm = normQualifier(node.qname ?? '');
+      const matchedQual = qNorm === plan.qualNorm ||
+        qNorm.endsWith('#' + plan.qualNorm) ||
+        qNorm.endsWith('/' + plan.qualNorm);
+      score *= matchedQual ? 3 : 0.6;
     }
   }
 
@@ -398,11 +446,18 @@ function scoreNode(node, plan, bodyHits) {
   }
   // A field whose parent is not a type (class/interface/type/enum) is a key
   // in an object or data literal — `{ recursive: true }`, test fixtures,
-  // config tables. Indexed so members of a namespace object resolve, but
-  // almost never what a search is for, and they would otherwise crowd out
-  // real functions and classes whose name contains the word.
-  if (node.kind === 'field' && !TYPE_PARENT.has(node.parent_kind)) score *= 0.3;
-  if (SECONDARY_PATH.test(node.path)) score *= 0.85;
+  // config tables. Keys inside a function/method body are ephemeral data
+  // (`{ jsonrpc: '2.0' }`) and penalized harder than top-level config tables.
+  if (node.kind === 'field' && !TYPE_PARENT.has(node.parent_kind)) {
+    score *= BODY_PARENT.has(node.parent_kind) ? 0.08 : 0.3;
+  }
+  // Object-literal arrow functions / inline callbacks (`{ resolve: (v) => ... }`)
+  // are extracted as `method` without a type parent; demote slightly below real
+  // class/interface methods and named functions.
+  if (node.kind === 'method' && !TYPE_PARENT.has(node.parent_kind)) {
+    score *= 0.75;
+  }
+  if (SECONDARY_PATH.test(node.path)) score *= 0.55;
   if (node.is_exported) score *= 1.05;
 
   return score;
@@ -462,6 +517,17 @@ function exactMatches(store, plan) {
     ));
   }
   return rows;
+}
+
+/** Symbols defined in a parsed file matching a file-path query (`src/core/rank.js`). */
+function pathSymbolMatches(store, pathQuery) {
+  const esc = escapeLike(pathQuery);
+  return store.all(
+    baseSelect(`WHERE n.kind != 'module'
+                  AND (LOWER(f.path) = ? OR LOWER(f.path) LIKE ? ESCAPE '\\')
+                ORDER BY (n.kind = 'field'), n.rank DESC, n.id LIMIT 30`),
+    pathQuery, `%/${esc}`
+  );
 }
 
 function prefixMatches(store, plan) {
@@ -729,38 +795,64 @@ export function suggestSymbols(store, query, { limit = 5, minShare = 0.5 } = {})
   const q = String(query || '').trim().toLowerCase();
   if (q.length < 3) return [];
 
-  const tris = trigrams(q);
-  if (!tris.length) return [];
+  const lookup = (needle, qualPrefix = null) => {
+    const tris = trigrams(needle);
+    if (!tris.length) return [];
 
-  // Surface every node sharing at least one query trigram (threshold 1), then
-  // apply the similarity floor in JS so it is a clean share of the query's
-  // trigrams. The LIMIT is generous because the floor + cap run afterwards; a
-  // tight SQL LIMIT would drop the best matches on a large index.
-  const holes = tris.map(() => '?').join(',');
-  const rows = store.all(
-    `SELECT n.id, n.name, n.qname, n.kind, n.rank, f.path,
-            COUNT(DISTINCT t.tri) AS shared
-       FROM trigrams t
-       JOIN nodes n ON n.id = t.node_id
-       JOIN files f ON f.id = n.file_id
-      WHERE t.tri IN (${holes}) AND n.kind != 'module'
-      GROUP BY n.id
-       ORDER BY shared DESC, n.rank DESC, n.id
-       LIMIT 80`,
-    ...tris
-  );
+    // Surface every node sharing at least one query trigram (threshold 1), then
+    // apply the similarity floor in JS so it is a clean share of the query's
+    // trigrams. The LIMIT is generous because the floor + cap run afterwards; a
+    // tight SQL LIMIT would drop the best matches on a large index.
+    const holes = tris.map(() => '?').join(',');
+    const rows = store.all(
+      `SELECT n.id, n.name, n.qname, n.kind, n.rank, f.path,
+              COUNT(DISTINCT t.tri) AS shared
+         FROM trigrams t
+         JOIN nodes n ON n.id = t.node_id
+         JOIN files f ON f.id = n.file_id
+        WHERE t.tri IN (${holes}) AND n.kind != 'module'
+        GROUP BY n.id
+         ORDER BY shared DESC, n.rank DESC, n.id
+         LIMIT 80`,
+      ...tris
+    );
 
-  const floor = tris.length * minShare;
-  const out = [];
-  const seen = new Set();
-  for (const r of rows) {
-    if (r.shared < floor) break; // rows are ordered by shared DESC
-    if (seen.has(r.id)) continue;
-    seen.add(r.id);
-    out.push({ name: r.name, qname: r.qname, path: r.path, kind: r.kind });
-    if (out.length >= limit) break;
+    const floor = tris.length * minShare;
+    let passed = rows.filter((r) => r.shared >= floor);
+    if (qualPrefix) {
+      const prefNorm = normQualifier(qualPrefix);
+      passed.sort((a, b) => {
+        const aHit = normQualifier(a.qname).includes(prefNorm) ? 1 : 0;
+        const bHit = normQualifier(b.qname).includes(prefNorm) ? 1 : 0;
+        return bHit - aHit || b.shared - a.shared || b.rank - a.rank || a.id - b.id;
+      });
+    }
+
+    const out = [];
+    const seen = new Set();
+    for (const r of passed) {
+      if (seen.has(r.id)) continue;
+      seen.add(r.id);
+      out.push({ name: qualPrefix ? displayName(r) : r.name, qname: r.qname, path: r.path, kind: r.kind });
+      if (out.length >= limit) break;
+    }
+    return out;
+  };
+
+  const direct = lookup(q);
+  if (direct.length) return direct;
+
+  // For a qualified query like `Store.opn` or `Client#connct`, trigrams are
+  // indexed on `n.name` (not `qname`), so the full string misses. Retry on the
+  // leaf segment and prefer symbols whose qualifier matches the prefix.
+  const parts = q.split(/::|[#.]/).filter(Boolean);
+  if (parts.length > 1) {
+    const leaf = parts[parts.length - 1];
+    if (leaf.length >= 3) {
+      return lookup(leaf, parts.slice(0, -1).join('#'));
+    }
   }
-  return out;
+  return [];
 }
 
 /** True when the index has no symbols at all (unbuilt/empty), so callers say so. */

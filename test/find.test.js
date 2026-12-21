@@ -445,6 +445,55 @@ test('findSymbol does not match bare names against file paths and respects quali
     // A path-like qualifier with no :: or # still resolves the module node.
     const modHits = findSymbol(fx.store, 'net/client.js');
     assert.ok(modHits.some((h) => h.kind === 'module' && h.path === 'src/net/client.js'));
+
+    // Dot notation resolves `#`-qualified class methods (`Client.connect` -> `Client#connect`).
+    const dotHits = findSymbol(fx.store, 'Client.connect');
+    assert.equal(dotHits.length, 1, 'exact suffix match must not drag in prefix siblings like connectAsync');
+    assert.equal(dotHits[0].qname, 'src/net/client.js::Client#connect');
+  } finally { fx.cleanup(); }
+});
+
+test('findSymbol exact suffix match does not report child object-literal fields as ambiguity', opts, async () => {
+  // Why it matters: previously findSymbol ORed exact suffix (`%::Store#open`)
+  // with prefix (`%::Store#open%`) in one query, so `map(symbol="Store#open")`
+  // returned `[Store#open, Store#open#recursive]` and told the caller to "pass
+  // the qualified name to choose" when they already had.
+  const fx = await buildFixture({
+    'package.json': '{"name":"demo"}',
+    'src/store.js': [
+      'export class Store {',
+      '  static open(dir) {',
+      '    return mkdir(dir, { recursive: true, mode: 0o755 });',
+      '  }',
+      '}',
+      '',
+    ].join('\n'),
+  });
+  try {
+    const hashHits = findSymbol(fx.store, 'Store#open', { limit: 5 });
+    assert.equal(hashHits.length, 1, `expected only Store#open, got ${hashHits.map((h) => h.qname)}`);
+    assert.equal(hashHits[0].qname, 'src/store.js::Store#open');
+
+    const dotHits = findSymbol(fx.store, 'Store.open', { limit: 5 });
+    assert.equal(dotHits.length, 1);
+    assert.equal(dotHits[0].qname, 'src/store.js::Store#open');
+  } finally { fx.cleanup(); }
+});
+
+test('find falls back to literal text for a compound identifier that is not a symbol', opts, async () => {
+  // Why it matters: a nonexistent compound identifier like
+  // `CUSTOM_NOT_FOUND_CODE` splits into common words ("not", "found", "code").
+  // Previously the symbol search returned bogus body hits on those words and
+  // never reached the literal text fallback.
+  const fx = await buildFixture({
+    'package.json': '{"name":"demo"}',
+    'src/a.js': 'export function check() { return "not found code"; }\n',
+    'native/err.c': '/* CUSTOM_NOT_FOUND_CODE is raised on timeout */\nint x = 0;\n',
+  });
+  try {
+    const answer = await find(fx.store, { root: fx.root }, { query: 'CUSTOM_NOT_FOUND_CODE' });
+    assert.equal(answer.mode, 'text', 'should fall back to literal text instead of returning bogus body hits');
+    assert.match(answer.lines.join('\n'), /native\/err\.c/);
   } finally { fx.cleanup(); }
 });
 

@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [0.10.1] — 2026-12-21
 ### Agents, Skills & MCP
 - **Higher-compliance agent instructions (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`,
   `copilot-instructions.md`).** Replaced soft descriptive bullet points with an
@@ -547,7 +549,8 @@ Initial release.
 - The `elm` and `ql` grammars are broken in that release and are refused with an
   explanatory message rather than an empty one.
 
-[Unreleased]: https://github.com/Ramachandrajoshi/Code-Graph/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/Ramachandrajoshi/Code-Graph/compare/v0.10.1...HEAD
+[0.10.1]: https://github.com/Ramachandrajoshi/Code-Graph/releases/tag/v0.10.1
 [0.10.0]: https://github.com/Ramachandrajoshi/Code-Graph/releases/tag/v0.10.0
 [0.9.0]: https://github.com/Ramachandrajoshi/Code-Graph/releases/tag/v0.9.0
 [0.8.0]: https://github.com/Ramachandrajoshi/Code-Graph/releases/tag/v0.8.0

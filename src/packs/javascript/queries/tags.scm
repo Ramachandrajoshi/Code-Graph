@@ -113,3 +113,102 @@
 (decorator
   [(identifier) @name
    (call_expression function: (identifier) @name)]) @reference.decorates
+
+; Local origin bindings: `const s = new Store()`, `this.store = store`, `x ??= fallback`.
+(variable_declarator
+  name: (identifier) @name
+  value: (_) @receiver) @reference.bind
+
+(assignment_expression
+  left: [(identifier) (member_expression)] @name
+  right: (_) @receiver) @reference.bind
+
+(augmented_assignment_expression
+  left: [(identifier) (member_expression)] @name
+  right: (_) @receiver) @reference.bind
+
+; Object destructuring from an expression: `const { store, registry: reg } = expr`.
+(variable_declarator
+  name: (object_pattern (shorthand_property_identifier_pattern) @name)
+  value: (_) @receiver) @reference.bind_prop
+
+(variable_declarator
+  name: (object_pattern
+    (object_assignment_pattern left: (shorthand_property_identifier_pattern) @name))
+  value: (_) @receiver) @reference.bind_prop
+
+(variable_declarator
+  name: (object_pattern
+    (pair_pattern
+      key: (property_identifier) @name
+      value: (identifier) @alias))
+  value: (_) @receiver) @reference.bind_prop
+
+; Formal parameters in source order (anchor on each parameter so byte-order
+; sorting preserves positional indices when plain and default params are mixed).
+(formal_parameters (identifier) @name @reference.param)
+(formal_parameters (assignment_pattern left: (identifier) @name) @reference.param)
+(formal_parameters (rest_pattern (identifier) @name) @reference.param)
+(formal_parameters (object_pattern (shorthand_property_identifier_pattern) @name @reference.param))
+(formal_parameters (object_pattern (object_assignment_pattern left: (shorthand_property_identifier_pattern) @name) @reference.param))
+(formal_parameters (object_pattern (pair_pattern value: (identifier) @name) @reference.param))
+(formal_parameters (object_pattern (pair_pattern value: (assignment_pattern left: (identifier) @name)) @reference.param))
+(formal_parameters (assignment_pattern left: (object_pattern (shorthand_property_identifier_pattern) @name @reference.param)))
+(formal_parameters (assignment_pattern left: (object_pattern (object_assignment_pattern left: (shorthand_property_identifier_pattern) @name) @reference.param)))
+(formal_parameters (assignment_pattern left: (object_pattern (pair_pattern value: (identifier) @name) @reference.param)))
+(formal_parameters (assignment_pattern left: (object_pattern (pair_pattern value: (assignment_pattern left: (identifier) @name)) @reference.param)))
+(arrow_function parameter: (identifier) @name @reference.param)
+
+; Returned expressions (block return and concise arrow body).
+(return_statement (_) @name) @reference.return
+(arrow_function
+  body: [(identifier) (member_expression) (call_expression) (new_expression) (await_expression)] @name) @reference.return
+
+; Call-site positional and options-object arguments for interprocedural origin flow.
+(call_expression
+  function: (_) @receiver
+  arguments: (arguments . [(identifier) (member_expression)] @name)) @reference.arg0
+
+(call_expression
+  function: (_) @receiver
+  arguments: (arguments . (_) . [(identifier) (member_expression)] @name)) @reference.arg1
+
+(call_expression
+  function: (_) @receiver
+  arguments: (arguments . (_) . (_) . [(identifier) (member_expression)] @name)) @reference.arg2
+
+(call_expression
+  function: (_) @receiver
+  arguments: (arguments . (_) . (_) . (_) . [(identifier) (member_expression)] @name)) @reference.arg3
+
+(new_expression
+  constructor: (_) @receiver
+  arguments: (arguments . [(identifier) (member_expression)] @name)) @reference.arg0
+
+(new_expression
+  constructor: (_) @receiver
+  arguments: (arguments . (_) . [(identifier) (member_expression)] @name)) @reference.arg1
+
+(new_expression
+  constructor: (_) @receiver
+  arguments: (arguments . (_) . (_) . [(identifier) (member_expression)] @name)) @reference.arg2
+
+(new_expression
+  constructor: (_) @receiver
+  arguments: (arguments . (_) . (_) . (_) . [(identifier) (member_expression)] @name)) @reference.arg3
+
+(new_expression
+  constructor: (_) @receiver
+  arguments: (arguments (object (shorthand_property_identifier) @name))) @reference.arg_opt
+
+(new_expression
+  constructor: (_) @receiver
+  arguments: (arguments (object (pair key: (property_identifier) @name value: [(identifier) (member_expression)] @alias)))) @reference.arg_opt
+
+(call_expression
+  function: (_) @receiver
+  arguments: (arguments (object (shorthand_property_identifier) @name))) @reference.arg_opt
+
+(call_expression
+  function: (_) @receiver
+  arguments: (arguments (object (pair key: (property_identifier) @name value: [(identifier) (member_expression)] @alias)))) @reference.arg_opt

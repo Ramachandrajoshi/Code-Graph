@@ -49,6 +49,55 @@
     arguments: (arguments (string) @source))
   (#eq? @_req "require")) @import
 
+; const { a: b } = require('mod')
+(variable_declarator
+  name: (object_pattern
+    (pair_pattern
+      key: (property_identifier) @symbol
+      value: (identifier) @alias))
+  value: (call_expression
+    function: (identifier) @_req
+    arguments: (arguments (string) @source))
+  (#eq? @_req "require")) @import
+
+; const fs = await import('node:fs')
+(variable_declarator
+  name: (identifier) @alias
+  value: (await_expression
+    (call_expression
+      function: (import)
+      arguments: (arguments (string) @source)))) @import
+
+; const { Store, Indexer } = await import('./store.js')
+(variable_declarator
+  name: (object_pattern (shorthand_property_identifier_pattern) @symbol)
+  value: (await_expression
+    (call_expression
+      function: (import)
+      arguments: (arguments (string) @source)))) @import
+
+; const { default: Better } = await import('better-sqlite3')
+(variable_declarator
+  name: (object_pattern
+    (pair_pattern
+      key: (property_identifier) @symbol
+      value: (identifier) @alias))
+  value: (await_expression
+    (call_expression
+      function: (import)
+      arguments: (arguments (string) @source)))) @import
+
+; const mod = (await import('./mod.js')).default  /  const fn = (await import('./mod.js')).foo
+(variable_declarator
+  name: (identifier) @alias
+  value: (member_expression
+    object: (parenthesized_expression
+      (await_expression
+        (call_expression
+          function: (import)
+          arguments: (arguments (string) @source))))
+    property: (property_identifier) @symbol)) @import
+
 ; await import('mod')
 (call_expression
   function: (import)

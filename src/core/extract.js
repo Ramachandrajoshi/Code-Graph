@@ -146,9 +146,10 @@ export function extract({ path, source, captures, pack }) {
     }
     while (open.length > 1 && open.at(-1).node.endByte <= ref.startByte) open.pop();
 
+    const baseName = ref.name ?? ref.text;
     refs.push({
       fromIndex: open.at(-1).index,
-      name: ref.name ?? ref.text,
+      name: ref.alias ? `${baseName}=${ref.alias}` : baseName,
       kind: normalizeKind(ref.suffix),
       line: ref.startLine,
       // Kept so a resolver can distinguish `foo()` from `obj.foo()` — the
@@ -210,12 +211,15 @@ function classify(match) {
   let anchor = null;
   let name = null;
   let receiver = null;
+  let alias = null;
 
   for (const cap of match.captures) {
     if (cap.name === 'name') {
       name = cap.text;
     } else if (cap.name === 'receiver') {
       receiver = cap.text;
+    } else if (cap.name === 'alias') {
+      alias = cap.text;
     } else if (cap.name.startsWith(DEF_PREFIX)) {
       role = 'definition';
       suffix = cap.name.slice(DEF_PREFIX.length);
@@ -234,6 +238,7 @@ function classify(match) {
     suffix,
     name,
     receiver,
+    alias,
     text: anchor.text,
     type: anchor.type,
     startByte: anchor.startByte,

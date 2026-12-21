@@ -393,3 +393,195 @@ export class Config { public static readonly retries = 3; }
   assert.equal(cls.doc, 'Configuration container.');
   assert.equal(retries.doc, null, 'same-line member after `{` must not inherit the class doc');
 });
+
+test('captures dynamic await import() and aliased require() bindings in JS and TS', opts, async () => {
+  // Dynamic imports and renamed destructuring (`default: Better`, `a: b`) are
+  // common for optional native dependencies; missing them leaves every method
+  // call on the imported handle unresolvable.
+  const src = `
+const fs = await import('node:fs');
+const { Store, Indexer } = await import('./store.js');
+const { a, default: Better } = await import('better-sqlite3');
+const { x, y: z } = require('./cjs.js');
+`;
+  for (const file of ['a.js', 'a.ts', 'a.tsx']) {
+    const { imports } = await parse(file, src);
+
+    const fsImp = imports.filter((i) => i.spec === 'node:fs');
+    assert.equal(fsImp.length, 1, `${file}: single row for default dynamic import`);
+    assert.equal(fsImp[0].symbol, null);
+    assert.equal(fsImp[0].alias, 'fs');
+
+    const storeImps = imports.filter((i) => i.spec === './store.js');
+    assert.deepEqual(
+      storeImps.map((i) => [i.symbol, i.alias]).sort(),
+      [['Indexer', 'Indexer'], ['Store', 'Store']],
+      `${file}: destructured dynamic import binds each symbol`
+    );
+
+    const sqliteImps = imports.filter((i) => i.spec === 'better-sqlite3');
+    assert.deepEqual(
+      sqliteImps.map((i) => [i.symbol, i.alias]).sort(),
+      [['a', 'a'], ['default', 'Better']],
+      `${file}: mixed shorthand and aliased pair_pattern in dynamic import`
+    );
+
+    const cjsImps = imports.filter((i) => i.spec === './cjs.js');
+    assert.deepEqual(
+      cjsImps.map((i) => [i.symbol, i.alias]).sort(),
+      [['x', 'x'], ['y', 'z']],
+      `${file}: aliased pair_pattern in CommonJS require()`
+    );
+  }
+});
+
+test('captures @reference.bind and @reference.bind_prop in JS and TS', opts, async () => {
+  // Local origin bindings feed the resolver's receiver-origin pass so calls
+  // like `this.store.query()` or `reg.lookup()` resolve without guessing.
+  const jsSrc = `
+class App {
+  init(ctx) {
+    const s = new Store();
+    this.store = s;
+    this.cache ??= new Cache();
+    const { store, registry: reg } = ctx;
+  }
+}
+`;
+  const js = await parse('a.js', jsSrc);
+  const jsBinds = js.refs.filter((r) => r.kind === 'bind');
+  assert.ok(jsBinds.some((r) => r.name === 's' && r.receiver === 'new Store()'));
+  assert.ok(jsBinds.some((r) => r.name === 'this.store' && r.receiver === 's'));
+  assert.ok(jsBinds.some((r) => r.name === 'this.cache' && r.receiver === 'new Cache()'));
+
+  const jsBindProps = js.refs.filter((r) => r.kind === 'bind_prop');
+  assert.ok(jsBindProps.some((r) => r.name === 'store' && r.receiver === 'ctx'));
+  assert.ok(jsBindProps.some((r) => r.name === 'registry=reg' && r.receiver === 'ctx'));
+
+  const tsSrc = `
+class App {
+  store: Store;
+  #priv: Helper;
+  init(ctx: Context) {
+    const s: Store = getStore();
+    const { store, registry: reg } = ctx;
+  }
+}
+`;
+  const ts = await parse('a.ts', tsSrc);
+  const tsBinds = ts.refs.filter((r) => r.kind === 'bind');
+  assert.ok(tsBinds.some((r) => r.name === 'store' && r.receiver === 'Store'));
+  assert.ok(tsBinds.some((r) => r.name === '#priv' && r.receiver === 'Helper'));
+  assert.ok(tsBinds.some((r) => r.name === 's' && r.receiver === 'Store'));
+  assert.ok(tsBinds.some((r) => r.name === 's' && r.receiver === 'getStore()'));
+
+  const tsBindProps = ts.refs.filter((r) => r.kind === 'bind_prop');
+  assert.ok(tsBindProps.some((r) => r.name === 'store' && r.receiver === 'ctx'));
+  assert.ok(tsBindProps.some((r) => r.name === 'registry=reg' && r.receiver === 'ctx'));
+});
+
+test('captures @reference.param in source order for JS and TS', opts, async () => {
+  // Positional argument flow (arg0/arg1/arg2 -> param) depends on parameters
+  // staying in exact source order even when plain, default, rest, and
+  // destructured parameter forms are mixed.
+  const js = await parse('a.js', `
+function mixed(a, b = 1, c, ...rest) {}
+function opts({ x, y = 2, z: w, k: v = 3 } = {}) {}
+const single = item => item.run();
+`);
+  const paramsOf = (ext, fnName) => {
+    const idx = ext.nodes.findIndex((n) => n.name === fnName);
+    return ext.refs.filter((r) => r.kind === 'param' && r.fromIndex === idx);
+  };
+  assert.deepEqual(paramsOf(js, 'mixed').map((r) => r.name), ['a', 'b', 'c', 'rest']);
+  assert.deepEqual(paramsOf(js, 'opts').map((r) => r.name), ['x', 'y', 'w', 'v']);
+  assert.deepEqual(paramsOf(js, 'single').map((r) => r.name), ['item']);
+
+  const ts = await parse('a.ts', `
+function typed(a: Store, b?: Config, c: string = 'x', ...rest: Item[]) {}
+function opts({ x, y = 2, z: w, k: v = 3 }: Opts) {}
+const single = item => item.run();
+`);
+  const typedParams = paramsOf(ts, 'typed');
+  assert.deepEqual(typedParams.map((r) => r.name), ['a', 'b', 'c', 'rest']);
+  assert.equal(typedParams[0].receiver, 'Store');
+  assert.equal(typedParams[1].receiver, 'Config');
+  assert.equal(typedParams[2].receiver, null);
+  assert.deepEqual(paramsOf(ts, 'opts').map((r) => r.name), ['x', 'y', 'w', 'v']);
+  assert.deepEqual(paramsOf(ts, 'single').map((r) => r.name), ['item']);
+});
+
+test('captures @reference.return and call-site @reference.arg0/arg1/arg2/arg_opt in JS and TS', opts, async () => {
+  // Return expressions and call-site arguments let the resolver propagate types
+  // across factory functions and constructor/helper boundaries.
+  const src = `
+function make() {
+  return new Store();
+}
+const getStore = () => this.store;
+const load = async () => await fetchStore();
+function wire(store, reg) {
+  run(store, this.cfg, reg);
+  new Indexer(store, this.cfg, reg);
+  new Indexer({ store, registry: reg, cfg: this.config });
+  run({ store, reg: this.reg });
+}
+`;
+  for (const file of ['a.js', 'a.ts']) {
+    const { refs } = await parse(file, src);
+
+    const returns = refs.filter((r) => r.kind === 'return');
+    assert.ok(returns.some((r) => r.name === 'new Store()'), `${file}: block return`);
+    assert.ok(returns.some((r) => r.name === 'this.store'), `${file}: concise arrow member return`);
+    assert.ok(returns.some((r) => r.name === 'await fetchStore()'), `${file}: concise arrow await return`);
+
+    const arg0 = refs.filter((r) => r.kind === 'arg0');
+    const arg1 = refs.filter((r) => r.kind === 'arg1');
+    const arg2 = refs.filter((r) => r.kind === 'arg2');
+    const argOpt = refs.filter((r) => r.kind === 'arg_opt');
+
+    assert.ok(arg0.some((r) => r.receiver === 'run' && r.name === 'store'), `${file}: call arg0`);
+    assert.ok(arg1.some((r) => r.receiver === 'run' && r.name === 'this.cfg'), `${file}: call arg1`);
+    assert.ok(arg2.some((r) => r.receiver === 'run' && r.name === 'reg'), `${file}: call arg2`);
+
+    assert.ok(arg0.some((r) => r.receiver === 'Indexer' && r.name === 'store'), `${file}: new arg0`);
+    assert.ok(arg1.some((r) => r.receiver === 'Indexer' && r.name === 'this.cfg'), `${file}: new arg1`);
+    assert.ok(arg2.some((r) => r.receiver === 'Indexer' && r.name === 'reg'), `${file}: new arg2`);
+
+    assert.ok(argOpt.some((r) => r.receiver === 'Indexer' && r.name === 'store'), `${file}: new shorthand arg_opt`);
+    assert.ok(argOpt.some((r) => r.receiver === 'Indexer' && r.name === 'registry=reg'), `${file}: new pair identifier arg_opt`);
+    assert.ok(argOpt.some((r) => r.receiver === 'Indexer' && r.name === 'cfg=this.config'), `${file}: new pair member arg_opt`);
+    assert.ok(argOpt.some((r) => r.receiver === 'run' && r.name === 'store'), `${file}: call shorthand arg_opt`);
+    assert.ok(argOpt.some((r) => r.receiver === 'run' && r.name === 'reg=this.reg'), `${file}: call pair member arg_opt`);
+  }
+});
+
+test('captures @reference.arg3 and (await import(...)).prop bindings in JS, TS, and TSX', opts, async () => {
+  // 4-argument helper calls (like toolMap(store, config, args, ledger)) and
+  // parenthesized dynamic imports (`(await import('./mod.js')).default`) are
+  // common in ESM codebases; without capturing them, those receivers degrade to
+  // INFERRED.
+  for (const file of ['a.js', 'a.ts', 'a.tsx']) {
+    const src = `
+async function load(a, b, c, ledger) {
+  const goPack = (await import('./packs/go.js')).default;
+  const helper = (await import('./util.js')).runHelper;
+  runTool(a, b, c, ledger);
+  new Runner(a, b, c, ledger);
+  return { goPack, helper };
+}
+`;
+    const { refs, imports } = await parse(file, src);
+    const arg3 = refs.filter((r) => r.kind === 'arg3');
+    assert.ok(arg3.some((r) => r.receiver === 'runTool' && r.name === 'ledger'), `${file}: call arg3`);
+    assert.ok(arg3.some((r) => r.receiver === 'Runner' && r.name === 'ledger'), `${file}: new arg3`);
+
+    const defImp = imports.find((i) => i.spec === './packs/go.js' && i.alias === 'goPack');
+    assert.ok(defImp, `${file}: (await import(...)).default captured`);
+    assert.equal(defImp.symbol, 'default');
+
+    const namedImp = imports.find((i) => i.spec === './util.js' && i.alias === 'helper');
+    assert.ok(namedImp, `${file}: (await import(...)).runHelper captured`);
+    assert.equal(namedImp.symbol, 'runHelper');
+  }
+});

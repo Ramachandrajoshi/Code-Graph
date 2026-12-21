@@ -74,18 +74,19 @@ export const METHODS = new Set([
   'toLocaleTimeString', 'getTime', 'now',
 
   // Buffer / TypedArray / Crypto
-  'alloc', 'allocUnsafe', 'byteLength', 'digest', 'isBuffer', 'readFloatLE',
-  'subarray', 'update', 'writeFloatLE',
+  'alloc', 'allocUnsafe', 'byteLength', 'digest', 'isBuffer', 'latin1Slice',
+  'readFloatLE', 'subarray', 'update', 'writeFloatLE',
 
   // Function / RegExp / iterator protocol
   'apply', 'bind', 'call', 'exec', 'test', 'toString', 'valueOf', 'next',
 
-  // Node & Web host objects: process.*, stream.*, fs.Stats.*, fetch/Abort/Worker, console.*.
-  'abort', 'arrayBuffer', 'clone', 'cwd', 'destroy', 'emit', 'emitWarning',
-  'end', 'exit', 'isDirectory', 'isFile', 'isSymbolicLink', 'json', 'off',
-  'on', 'once', 'pause', 'pipe', 'postMessage', 'resume', 'terminate', 'text',
-  'timeout', 'write', 'log', 'warn', 'error', 'info', 'debug', 'trace',
-  'nextTick',
+  // Node & Web host objects: process.*, stream.*, fs.Stats.*, fetch/Abort/Worker,
+  // console.*, and node:test TestContext.
+  'abort', 'arrayBuffer', 'clone', 'cwd', 'destroy', 'diagnostic', 'emit',
+  'emitWarning', 'end', 'exit', 'isDirectory', 'isFile', 'isSymbolicLink',
+  'json', 'off', 'on', 'once', 'pause', 'pipe', 'postMessage', 'resume',
+  'skip', 'terminate', 'text', 'timeout', 'write', 'log', 'warn', 'error',
+  'info', 'debug', 'trace', 'nextTick',
 ]);
 
 export default { globals: GLOBALS, methods: METHODS, package: 'javascript' };

@@ -262,16 +262,48 @@ export function findSymbol(store, query, { limit = 10 } = {}) {
   );
   if (exactName.length) return exactName;
 
-  // A qualified name without its path (`Class#method`, as search results print
-  // it) lands here. Names ending in the query come first: `Store#open` means
-  // that method, not `Store#openDatabase`, however the two happen to rank.
-  // The query is escaped, so a `_` in a name is not a wildcard.
+  // Only fall back to qualified-name matching when the caller actually supplied
+  // a qualifier separator (`::`, `#`, `.`, or `/`). A bare name that missed
+  // exact qname and exact name must return [] so callers report "No symbol
+  // named ... Did you mean ...?" instead of matching unrelated symbols whose
+  // file path happens to contain the word.
+  const hasSymbolSep = query.includes('::') || query.includes('#');
+  const hasQualifier = hasSymbolSep || query.includes('.') || query.includes('/');
+  if (!hasQualifier) return [];
+
+  // Match only at qualifier boundaries so `Client#connect` matches
+  // `src/net/client.js::Client#connect` without matching `MyClient#connect`,
+  // and rank exact suffix matches ahead of prefix matches like
+  // `Client#connectAsync`. Module nodes are excluded unless the query has no
+  // symbol separator (`::` / `#`) and matches a file path.
   const like = query.replace(/[\\%_]/g, (c) => `\\${c}`);
+  const sufColon = `%::${like}`;
+  const sufHash = `%#${like}`;
+  const sufDot = `%.${like}`;
+  const sufSlash = `%/${like}`;
+  const preColon = `%::${like}%`;
+  const preHash = `%#${like}%`;
   return store.all(
     `SELECT n.*, f.path FROM nodes n JOIN files f ON f.id = n.file_id
-      WHERE n.qname LIKE ? ESCAPE '\\'
-      ORDER BY (n.qname LIKE ? ESCAPE '\\') DESC, n.rank DESC, n.id LIMIT ?`,
-    `%${like}%`, `%${like}`, limit
+      WHERE (
+        n.qname LIKE ? ESCAPE '\\'
+        OR n.qname LIKE ? ESCAPE '\\'
+        OR n.qname LIKE ? ESCAPE '\\'
+        OR n.qname LIKE ? ESCAPE '\\'
+        OR n.qname LIKE ? ESCAPE '\\'
+        OR n.qname LIKE ? ESCAPE '\\'
+      )
+      AND (n.kind != 'module' OR (? = 0 AND (f.path = ? OR f.path LIKE ? ESCAPE '\\')))
+      ORDER BY (
+        n.qname LIKE ? ESCAPE '\\'
+        OR n.qname LIKE ? ESCAPE '\\'
+        OR n.qname LIKE ? ESCAPE '\\'
+        OR n.qname LIKE ? ESCAPE '\\'
+      ) DESC, n.rank DESC, n.id LIMIT ?`,
+    sufColon, sufHash, sufDot, sufSlash, preColon, preHash,
+    hasSymbolSep ? 1 : 0, query, sufSlash,
+    sufColon, sufHash, sufDot, sufSlash,
+    limit
   );
 }
 

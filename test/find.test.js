@@ -398,3 +398,94 @@ test('an index built before bodies were searchable is rebuilt, whoever opens it 
     fx.registry.dispose();
   }
 });
+
+// ---------------------------------------------------------------------------
+// regressions: findSymbol boundaries, path normalization, UTF-8 text clipping
+// ---------------------------------------------------------------------------
+
+test('findSymbol does not match bare names against file paths and respects qualifier boundaries', opts, async () => {
+  // Why it matters: previously findSymbol fell back to `qname LIKE '%query%'`
+  // for every miss. Asking for a bare name like `retrieve` (no symbol of that
+  // name) silently returned an arbitrary function in `src/core/retrieve.js`
+  // instead of [] (which triggers "No symbol named ... Did you mean ...?"),
+  // and `Client#connect` could match `MyClient#connect`.
+  const fx = await buildFixture({
+    'package.json': '{"name":"demo"}',
+    'src/core/retrieve.js': 'export function outlineFile() { return 1; }\n',
+    'src/net/client.js': [
+      'export class Client {',
+      '  connect() { return 1; }',
+      '  connectAsync() { return 2; }',
+      '}',
+      'export class MyClient {',
+      '  connect() { return 3; }',
+      '}',
+      '',
+    ].join('\n'),
+  });
+  try {
+    assert.deepEqual(
+      findSymbol(fx.store, 'retrieve'),
+      [],
+      'bare name with no symbol match must return [] rather than matching a file path'
+    );
+
+    const hits = findSymbol(fx.store, 'Client#connect');
+    assert.ok(hits.length >= 1, 'qualified Client#connect must resolve');
+    assert.equal(hits[0].qname, 'src/net/client.js::Client#connect', 'exact suffix beats connectAsync');
+    assert.ok(
+      !hits.some((h) => h.qname.includes('MyClient#connect')),
+      'must not match across a non-boundary prefix like MyClient#connect'
+    );
+    assert.ok(
+      hits.every((h) => h.kind !== 'module'),
+      'symbol-qualified lookup must exclude module nodes'
+    );
+
+    // A path-like qualifier with no :: or # still resolves the module node.
+    const modHits = findSymbol(fx.store, 'net/client.js');
+    assert.ok(modHits.some((h) => h.kind === 'module' && h.path === 'src/net/client.js'));
+  } finally { fx.cleanup(); }
+});
+
+test('find normalizes ./, trailing /, and backslashes in path filters', opts, async () => {
+  // Why it matters: CLI callers pass path arguments directly to find(), so
+  // `./src/net/` or Windows `src\\net\\` failed to match POSIX index paths when
+  // normalization only lived in the MCP wrapper.
+  const fx = await buildFixture(REPO);
+  try {
+    const config = { root: fx.root };
+    for (const variant of ['./src/net/', 'src\\net\\', 'src\\net', './src/net']) {
+      const sym = await find(fx.store, config, { query: 'sendChunk', path: variant });
+      assert.equal(sym.mode, 'symbols', `symbol mode should match for path=${variant}`);
+      assert.equal(sym.hits[0].node.name, 'sendChunk');
+
+      const txt = await find(fx.store, config, { query: '"connection refused"', path: variant });
+      assert.equal(txt.mode, 'text', `text mode should match for path=${variant}`);
+      assert.match(txt.lines[0], /2 lines in 1 file/);
+    }
+  } finally { fx.cleanup(); }
+});
+
+test('textSearch clip preserves UTF-8 codepoint boundaries and centers on multibyte lines', opts, async () => {
+  // Why it matters: slicing raw UTF-8 buffers at byte offsets without aligning
+  // `from` and `to` to codepoint boundaries produced spurious U+FFFD characters
+  // at clip edges, and using raw byte offsets for `center` shifted the window
+  // past the match on long lines full of 3- and 4-byte UTF-8 characters.
+  const files = { 'package.json': '{"name":"utf8"}' };
+  for (const pad of [179, 180, 181]) {
+    files[`src/mb_${pad}.js`] =
+      `export const s${pad} = "${'中'.repeat(pad)} TARGET_NEEDLE_${pad} ${'🚀'.repeat(120)}";\n`;
+  }
+  const fx = await buildFixture(files);
+  try {
+    for (const pad of [179, 180, 181]) {
+      const needle = `TARGET_NEEDLE_${pad}`;
+      const res = await textSearch(fx.store, fx.root, needle);
+      assert.equal(res.matches.length, 1, `expected match in mb_${pad}.js`);
+      const text = res.matches[0].text;
+      assert.ok(!text.includes('\uFFFD'), `clip emitted U+FFFD on mb_${pad}.js: ${text}`);
+      assert.ok(text.includes(needle), `clip window missed the needle on multibyte line mb_${pad}.js: ${text}`);
+    }
+  } finally { fx.cleanup(); }
+});

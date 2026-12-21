@@ -90,7 +90,12 @@ export class Store {
   _configure() {
     // WAL lets the MCP server read while a watch process writes — without it,
     // every incremental update would block in-flight agent queries.
-    if (this.file !== ':memory:') this.db.exec('PRAGMA journal_mode = WAL');
+    if (this.file !== ':memory:') {
+      this.db.exec('PRAGMA journal_mode = WAL');
+      // Wait for concurrent writers (watch, git hooks, parallel MCP/CLI queries)
+      // rather than immediately failing with SQLITE_BUSY.
+      this.db.exec('PRAGMA busy_timeout = 5000');
+    }
     this.db.exec('PRAGMA synchronous = NORMAL');
     this.db.exec('PRAGMA foreign_keys = ON');
     this.db.exec('PRAGMA temp_store = MEMORY');

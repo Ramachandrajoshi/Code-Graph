@@ -26,7 +26,7 @@ export async function run(args) {
 
   try {
     const dir = args.dir ?? 'callers';
-    const node = resolveOne(store, target);
+    const { node, others } = resolveOne(store, target);
 
     // Optional precision pass: consult a language server to turn name-match
     // guesses into proven edges. Explicit because starting a language server is
@@ -58,9 +58,14 @@ export async function run(args) {
         );
     }
 
+    const ambiguity = formatAmbiguity(target, others);
+    if (ambiguity) lines.push('', ambiguity);
+
     if (args.json) return json({ symbol: node.qname, direction: dir, lines });
 
-    const fitted = fitToBudget(lines, args.budget ?? config.defaultBudget);
+    const rawBudget = args.budget ?? config.defaultBudget;
+    const budget = rawBudget > 0 ? rawBudget : null;
+    const fitted = fitToBudget(lines, budget);
     for (const line of fitted.lines) out(line);
     if (fitted.dropped) out(color.dim(`... ${fitted.dropped} more (raise --budget)`));
 
@@ -76,7 +81,11 @@ export async function run(args) {
 
 function resolveOne(store, target) {
   const matches = findSymbol(store, target, { limit: 5 });
-  if (matches.length) return matches[0];
+  if (matches.length) {
+    const node = matches[0];
+    const others = matches.slice(1).filter((m) => m.id !== node.id);
+    return { node, others };
+  }
 
   // A miss here is ambiguous: is the file not in the index, or is it indexed
   // but has nothing graph traversal can walk (an image, a config file, a
@@ -92,6 +101,16 @@ function resolveOne(store, target) {
   }
 
   throw new Error(`No symbol named '${target}'. Try \`cgraph find ${target}\`.`);
+}
+
+function formatAmbiguity(target, others) {
+  if (!others.length) return null;
+  const atLeast = others.length === 4 ? 'at least ' : '';
+  return (
+    `(${atLeast}${others.length} other symbol${others.length > 1 ? 's' : ''} matching '${target}': ` +
+    others.map((m) => `${displayName(m)} ${m.path}:${m.start_line}`).join(', ') +
+    ' — pass the qualified name to choose)'
+  );
 }
 
 function findFileByName(store, target) {
@@ -248,20 +267,21 @@ function renderPath(store, node, args, lines) {
   const toName = args._[1] ?? args.to;
   if (!toName) throw new Error('graph --dir path: give a destination symbol as the second argument');
 
-  const dest = resolveOne(store, toName);
+  const { node: dest, others: destOthers } = resolveOne(store, toName);
   const ids = shortestPath(store, node.id, dest.id, { maxDepth: args.depth ?? 8 });
 
   if (!ids) {
     lines.push(`no call path from ${node.qname} to ${dest.qname}`);
-    return;
+  } else {
+    const rows = hydrate(store, ids);
+    lines.push(`${rows.length - 1} hops from ${node.qname} to ${dest.qname}:`);
+    lines.push('');
+    rows.forEach((r, i) => {
+      lines.push(`  ${i === 0 ? ' ' : '↓'} ${displayName(r)}  ${r.path}:${r.start_line}`);
+    });
   }
-
-  const rows = hydrate(store, ids);
-  lines.push(`${rows.length - 1} hops from ${node.qname} to ${dest.qname}:`);
-  lines.push('');
-  rows.forEach((r, i) => {
-    lines.push(`  ${i === 0 ? ' ' : '↓'} ${displayName(r)}  ${r.path}:${r.start_line}`);
-  });
+  const destNote = formatAmbiguity(toName, destOthers);
+  if (destNote) lines.push('', destNote);
 }
 
 function help() {

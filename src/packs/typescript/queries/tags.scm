@@ -111,7 +111,7 @@
   value: [(string) (number) (true) (false) (null) (object) (array)]) @definition.field
 
 (object
-  (shorthand_property_identifier) @name) @definition.field
+  (shorthand_property_identifier) @name @definition.field)
 
 ;; ---------------------------------------------------------------- references
 

@@ -203,8 +203,23 @@ function enclosing(symbols, line) {
 /** One line of source, trimmed, and windowed around the hit when it is long. */
 function clip(buf, lineStart, lineEnd, at) {
   // A minified or data line can be megabytes; decode only around the hit.
-  const from = Math.max(lineStart, at - LINE_CHARS * 2);
-  const to = Math.min(lineEnd, at + LINE_CHARS * 2);
+  let from = Math.max(lineStart, at - LINE_CHARS * 2);
+  let to = Math.min(lineEnd, at + LINE_CHARS * 2);
+
+  // Never slice mid-codepoint in UTF-8: advance `from` past continuation bytes
+  // (10xxxxxx) and drop any incomplete trailing multi-byte sequence at `to`.
+  while (from < at && (buf[from] & 0xc0) === 0x80) from++;
+  if (to < lineEnd && to > from) {
+    let lead = to - 1;
+    while (lead > from && (buf[lead] & 0xc0) === 0x80) lead--;
+    const b = buf[lead];
+    let expected = 1;
+    if ((b & 0xe0) === 0xc0) expected = 2;
+    else if ((b & 0xf0) === 0xe0) expected = 3;
+    else if ((b & 0xf8) === 0xf0) expected = 4;
+    if (lead + expected > to) to = lead;
+  }
+
   let text = buf.toString('utf8', from, to).replace(/\s+/g, ' ');
   const cutLeft = from > lineStart;
   const cutRight = to < lineEnd;
@@ -212,9 +227,14 @@ function clip(buf, lineStart, lineEnd, at) {
   if (!cutRight) text = text.trimEnd();
 
   if (text.length > LINE_CHARS) {
-    const center = Math.min(text.length, at - from);
-    const start = Math.max(0, Math.min(text.length - LINE_CHARS, Math.floor(center - LINE_CHARS / 3)));
-    const end = start + LINE_CHARS;
+    let prefix = buf.toString('utf8', from, at).replace(/\s+/g, ' ');
+    if (!cutLeft) prefix = prefix.trimStart();
+    const center = Math.min(text.length, prefix.length);
+    let start = Math.max(0, Math.min(text.length - LINE_CHARS, Math.floor(center - LINE_CHARS / 3)));
+    let end = start + LINE_CHARS;
+    // Avoid splitting a UTF-16 surrogate pair at the window edge.
+    if (start > 0 && text.charCodeAt(start) >= 0xdc00 && text.charCodeAt(start) <= 0xdfff) start++;
+    if (end < text.length && text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff) end--;
     return (start > 0 || cutLeft ? '…' : '') + text.slice(start, end) + (end < text.length || cutRight ? '…' : '');
   }
   return (cutLeft ? '…' : '') + text + (cutRight ? '…' : '');

@@ -49,6 +49,9 @@
 (namespace_declaration
   name: [(identifier) (qualified_name)] @name) @definition.module
 
+(file_scoped_namespace_declaration
+  name: [(identifier) (qualified_name)] @name) @definition.module
+
 ;; ---------------------------------------------------------------- references
 
 ; Foo()

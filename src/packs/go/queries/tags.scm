@@ -17,24 +17,24 @@
 (type_declaration
   (type_spec
     name: (type_identifier) @name
-    type: (struct_type))) @definition.class
+    type: (struct_type)) @definition.class)
 
 (type_declaration
   (type_spec
     name: (type_identifier) @name
-    type: (interface_type))) @definition.interface
+    type: (interface_type)) @definition.interface)
 
 (type_declaration
   (type_spec
-    name: (type_identifier) @name)) @definition.type
+    name: (type_identifier) @name) @definition.type)
 
 (const_declaration
   (const_spec
-    name: (identifier) @name)) @definition.const
+    name: (identifier) @name) @definition.const)
 
 (var_declaration
   (var_spec
-    name: (identifier) @name)) @definition.var
+    name: (identifier) @name) @definition.var)
 
 (field_declaration
   name: (field_identifier) @name) @definition.field

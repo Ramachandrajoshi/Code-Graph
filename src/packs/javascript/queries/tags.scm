@@ -84,7 +84,7 @@
 
 ; Shorthand: `const api = { create, destroy }`
 (object
-  (shorthand_property_identifier) @name) @definition.field
+  (shorthand_property_identifier) @name @definition.field)
 
 ; CommonJS exports: `exports.foo = ...` / `module.exports.foo = ...`
 (assignment_expression

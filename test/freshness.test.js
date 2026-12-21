@@ -20,6 +20,7 @@ import { walk } from '../src/core/walker.js';
 import { DEFAULTS } from '../src/core/config.js';
 import { Store } from '../src/core/store.js';
 import { Indexer } from '../src/core/indexer.js';
+import { PackRegistry } from '../src/packs/registry.js';
 
 const require = createRequire(import.meta.url);
 const skip = (() => {
@@ -116,6 +117,117 @@ test('touching a file without editing it does not re-parse it', opts, () => {
     // Anchored: an unanchored /changed\s+\d/ also matches "unchanged   2".
     assert.ok(!/^\s*changed\s+[1-9]/m.test(output), `expected no changes, got:\n${output}`);
   } finally { cleanup(root); }
+});
+
+test('touching a file updates stored mtime so the next update takes the stat fast path', opts, async () => {
+  // Previously an unchanged-hash file kept its stale stored mtime forever, so a
+  // single `touch` caused every subsequent freshness check to miss the stat
+  // fast path and re-read the file on disk.
+  const root = makeRepo();
+  const priorHome = process.env.CGRAPH_HOME;
+  process.env.CGRAPH_HOME = path.join(root, '.cache');
+  try {
+    const config = {
+      ...DEFAULTS,
+      root,
+      dir: path.join(root, '.cgraph'),
+      db: path.join(root, '.cgraph', 'index.db'),
+    };
+    const store = await Store.open(config.db);
+    const registry = await PackRegistry.load(config);
+    try {
+      await new Indexer({ store, config, registry }).run();
+      const target = path.join(root, 'src', 'a.js');
+      const beforeMtime = store.getFileByPath('src/a.js').mtime;
+
+      const future = new Date(Date.now() + 10_000);
+      fs.utimesSync(target, future, future);
+      const diskMtime = Math.floor(fs.statSync(target).mtimeMs);
+      assert.notEqual(diskMtime, beforeMtime, 'sanity: touch moved disk mtime');
+
+      const stats = await new Indexer({ store, config, registry }).run();
+      assert.equal(stats.changed, 0, 'touching without editing must not re-parse');
+      assert.equal(store.getFileByPath('src/a.js').mtime, diskMtime,
+        'stored mtime must be updated so the next walk hits the stat fast path');
+
+      // Verify the next walk actually skips reading the file on stat alone.
+      let readCount = 0;
+      for (const f of walk(root, config, {
+        isUnchanged: (rel, st) => {
+          const prior = store.getFileByPath(rel);
+          return !!prior && prior.mtime === st.mtime && prior.size === st.size;
+        },
+      })) {
+        if (f.rel === 'src/a.js') {
+          assert.equal(f.unchanged, true, 'touched file must now pass the stat fast path');
+          if (f.content !== undefined) readCount++;
+        }
+      }
+      assert.equal(readCount, 0, 'the next run must not re-read the touched file');
+    } finally {
+      store.close();
+      registry.dispose();
+    }
+  } finally {
+    if (priorHome === undefined) delete process.env.CGRAPH_HOME;
+    else process.env.CGRAPH_HOME = priorHome;
+    cleanup(root);
+  }
+});
+
+test('editing a parsed file to become generated clears its symbols and re-runs resolution/ranking', opts, async () => {
+  // When a previously parsed file becomes skipped (generated/minified/unparsed),
+  // its symbols are wiped by _persistStub, so Indexer must count it as a change
+  // (`touched > 0`) and re-run Resolver + computeRanks rather than leaving the
+  // graph and ranks stale.
+  const root = makeRepo({
+    'src/lib.js': 'export function helperFn() { return 1; }\n',
+    'src/app.js': "import { helperFn } from './lib';\nexport function run() { return helperFn(); }\n",
+  });
+  const priorHome = process.env.CGRAPH_HOME;
+  process.env.CGRAPH_HOME = path.join(root, '.cache');
+  try {
+    const config = {
+      ...DEFAULTS,
+      root,
+      dir: path.join(root, '.cgraph'),
+      db: path.join(root, '.cgraph', 'index.db'),
+    };
+    const store = await Store.open(config.db);
+    const registry = await PackRegistry.load(config);
+    try {
+      await new Indexer({ store, config, registry }).run();
+      assert.equal(store.getFileByPath('src/lib.js').parsed, 1);
+      assert.ok(store.get("SELECT id FROM nodes WHERE name = 'helperFn'"), 'helperFn initially indexed');
+
+      // Mark src/lib.js as generated so it transitions from parsed -> skipped.
+      const libPath = path.join(root, 'src', 'lib.js');
+      fs.writeFileSync(libPath, '// @generated\nexport function helperFn() { return 1; }\n');
+      const future = new Date(Date.now() + 5_000);
+      fs.utimesSync(libPath, future, future);
+
+      const stats = await new Indexer({ store, config, registry }).run();
+      const libRow = store.getFileByPath('src/lib.js');
+      assert.equal(libRow.parsed, 0, 'generated file is now a stub');
+      assert.equal(libRow.skip_reason, 'generated');
+      assert.equal(store.get("SELECT id FROM nodes WHERE name = 'helperFn'"), undefined,
+        'symbols from the newly-generated file must be cleared');
+      assert.ok(stats.changed >= 1, 'parsed -> skipped transition must count as changed');
+      assert.ok(stats.resolution, 'Resolver must re-run after clearing a parsed file');
+      assert.ok(stats.ranking, 'computeRanks must re-run after clearing a parsed file');
+      assert.ok(
+        store.get("SELECT id FROM unresolved WHERE name = 'helperFn'"),
+        'callers of the cleared symbol must be re-resolved'
+      );
+    } finally {
+      store.close();
+      registry.dispose();
+    }
+  } finally {
+    if (priorHome === undefined) delete process.env.CGRAPH_HOME;
+    else process.env.CGRAPH_HOME = priorHome;
+    cleanup(root);
+  }
 });
 
 test('needsFullReindex forces a repersist even for stat-unchanged files', async () => {
@@ -236,7 +348,12 @@ test('a running server notices a deleted file', opts, async () => {
   } finally { cleanup(root); }
 });
 
-test('status refreshes immediately, ignoring the throttle', opts, async () => {
+test('auto-refresh respects the throttle window and picks up the file once it expires', opts, async () => {
+  // The throttle keeps a rapid burst of tool calls from walking the repo on
+  // every turn. Verify both halves honestly: inside the window a newly created
+  // file is not yet indexed (strictly "No symbols matching", not a false match
+  // on the queried name echoed back in the miss text), and once the window
+  // expires the real definition location `src/c.js:1` appears.
   const root = makeRepo();
   try {
     cli(root, ['index', '--quiet']);
@@ -249,14 +366,21 @@ test('status refreshes immediately, ignoring the throttle', opts, async () => {
       fs.writeFileSync(path.join(root, 'src', 'c.js'), 'export function deltaFn() { return 4; }\n');
       await wait(200);   // deliberately inside the throttle window
 
-      send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'status', arguments: {} } });
-      await wait(1500);
+      send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'find', arguments: { query: 'deltaFn' } } });
+      await wait(400);
+
+      await wait(3200);  // past the throttle window
       send({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'find', arguments: { query: 'deltaFn' } } });
-      await wait(800);
+      await wait(1500);
     });
 
-    assert.match(responses.find((r) => r.id === 4).result.content[0].text, /deltaFn/,
-      'an explicit status must bypass the throttle');
+    const inside = responses.find((r) => r.id === 3).result.content[0].text;
+    const after = responses.find((r) => r.id === 4).result.content[0].text;
+
+    assert.match(inside, /No symbols matching/,
+      'inside the throttle window the new file must not be indexed yet');
+    assert.match(after, /src\/c\.js:1/,
+      'once the throttle expires the real symbol location must appear');
   } finally { cleanup(root); }
 });
 

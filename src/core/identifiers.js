@@ -81,7 +81,7 @@ function isDigit(c) { return c >= '0' && c <= '9'; }
 const BODY_SCAN_CHARS = 24000;
 const BODY_TERM_CAP = 256;
 
-const WORD = /[A-Za-z_À-￿][A-Za-z0-9_À-￿]{2,}/g;
+const WORD = /[\p{L}_][\p{L}\p{N}_]{2,}/gu;
 
 /**
  * The distinct words a piece of source uses, for full-text indexing.
@@ -125,17 +125,27 @@ export function searchTerms(text) {
   return [...seen].join(' ');
 }
 
+const DOUBLED_SUFFIX = new Set(['ings', 'ing', 'ers', 'ed', 'er']);
+const DOUBLED_CONSONANT = /([bdgmnprtv])\1$/;
+
 /**
  * A crude stem: the query word with one common English suffix removed.
  *
  * Used only as a prefix to match against, so it does not have to be a real
  * word — "pars" is what lets "parsing" find `parseConfig` and `Parser`. Never
- * shortens below four characters, where a prefix starts matching everything.
+ * shortens below four characters, except when collapsing a doubled consonant
+ * introduced by `-ing`/`-ed`/`-er` (`running` -> `run`, `mapped` -> `map`).
  */
 export function stem(word) {
   const w = word.toLowerCase();
   for (const suffix of ['ations', 'ation', 'ings', 'ing', 'ies', 'ers', 'ed', 'es', 'er', 's']) {
-    if (w.endsWith(suffix) && w.length - suffix.length >= 4) return w.slice(0, w.length - suffix.length);
+    if (w.endsWith(suffix) && w.length - suffix.length >= 4) {
+      const base = w.slice(0, w.length - suffix.length);
+      if (DOUBLED_SUFFIX.has(suffix) && DOUBLED_CONSONANT.test(base)) {
+        return base.slice(0, -1);
+      }
+      return base;
+    }
   }
   return w;
 }

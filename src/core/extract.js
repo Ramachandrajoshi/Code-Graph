@@ -105,7 +105,7 @@ export function extract({ path, source, captures, pack }) {
     const node = {
       kind,
       name,
-      qname: buildQName(parent.node, name, kind, path),
+      qname: buildQName(parent.node, name, kind, path, def.receiver),
       startLine: def.startLine,
       endLine: def.endLine,
       startByte: def.startByte,
@@ -251,8 +251,10 @@ function classify(match) {
  * languages' own docs use, which makes qnames readable to both the agent and a
  * human skimming output.
  */
-function buildQName(parent, name, kind, path) {
-  if (!parent || parent.kind === 'module') return `${path}::${name}`;
+function buildQName(parent, name, kind, path, receiver = null) {
+  if (!parent || parent.kind === 'module') {
+    return receiver ? `${path}::${receiver}#${name}` : `${path}::${name}`;
+  }
   const sep = kind === 'method' || kind === 'field' ? '#' : '.';
   return `${parent.qname}${sep}${name}`;
 }
@@ -279,6 +281,12 @@ function genericSignature(def, source) {
  * essentially every language in the grammar set.
  */
 function genericDocComment(def, source) {
+  // If structural delimiters precede this definition on the same line (e.g.
+  // `class C { public static readonly x = 1; }`), any comment above the line
+  // belongs to the enclosing construct rather than this inline member.
+  const lineStart = def.startByte > 0 ? source.lastIndexOf('\n', def.startByte - 1) + 1 : 0;
+  if (/[{;,]/.test(source.slice(lineStart, def.startByte))) return null;
+
   // Read upwards and stop at the first non-comment line. Splitting the whole
   // prefix instead made this quadratic in file size (see core/text.js).
   const collected = [];

@@ -1111,3 +1111,89 @@ test('an oversized frame fails as a readable tool result, not a crash (server su
     assert.deepEqual(responses.find((r) => r.id === 3).result, {}, 'the session keeps serving after the monster frame');
   } finally { fx.cleanup(); }
 });
+
+// ---------------------------------------------------------------- Phase 2 parity fixes
+
+test('map rejects passing both path and symbol', opts, async () => {
+  // Why this matters: `map` routes either to structural outline (path) or
+  // relationships (symbol). Silently dropping `path` when both are passed makes
+  // the agent believe its path filter was applied to the graph query.
+  const fx = await buildFixture(REPO);
+  try {
+    const res = await toolCall(fx.root, 'map', { path: 'src/db.js', symbol: 'findUser' });
+    assert.equal(res.isError, true);
+    assert.match(res.content[0].text, /Pass either `path` or `symbol` to `map`, not both\./);
+  } finally { fx.cleanup(); }
+});
+
+test('map on a deeply nested bad path walks upward to the nearest indexed level', opts, async () => {
+  // Why this matters: checking only one parent segment (`src/a/b` for
+  // `src/a/b/nope`) still returned "no indexed files", forcing the agent into
+  // extra round trips to discover `src`.
+  const fx = await buildFixture(REPO);
+  try {
+    const text = (await toolCall(fx.root, 'map', { path: 'src/a/b/nope' })).content[0].text;
+    assert.match(text, /No file or directory 'src\/a\/b\/nope'\./);
+    assert.match(text, /Nearest indexed level \(src\):/);
+    assert.match(text, /src\/db\.js/, 'lists the actual indexed contents at src');
+  } finally { fx.cleanup(); }
+});
+
+test('map direction="path" with a typo in `to` suggests the real symbol', opts, async () => {
+  // Why this matters: a bare "No symbol named" on `to` is a dead end that
+  // forces an extra `find` call, whereas the source-symbol miss already offers
+  // closest real names for self-correction.
+  const fx = await buildFixture(REPO);
+  try {
+    const res = await toolCall(fx.root, 'map', {
+      symbol: 'handleLogin',
+      direction: 'path',
+      to: 'fndUser',
+    });
+    assert.equal(res.isError, true);
+    assert.match(res.content[0].text, /No symbol named 'fndUser'\./);
+    assert.match(res.content[0].text, /findUser/, 'suggests the closest real symbol');
+  } finally { fx.cleanup(); }
+});
+
+test('map direction="path" discloses an ambiguous `to` symbol', opts, async () => {
+  // Why this matters: if `to` matches multiple symbols, silently picking the
+  // top-ranked one can report "No call path" when the path goes to the other.
+  const fx = await buildFixture({
+    'package.json': '{"name":"ambig-to"}',
+    'src/a.js': 'export function helper() { return 1; }\n',
+    'src/b.js': 'export function helper() { return 2; }\n',
+    'src/c.js': "import { helper } from './a';\nexport function entry() { return helper(); }\n",
+  });
+  try {
+    const text = (await toolCall(fx.root, 'map', {
+      symbol: 'entry',
+      direction: 'path',
+      to: 'helper',
+    })).content[0].text;
+    assert.match(text, /other symbol matching 'helper'/, 'surfaces the other candidate for `to`');
+  } finally { fx.cleanup(); }
+});
+
+test('find and map treat budget: 0 as unlimited, not zero lines', opts, async () => {
+  // Why this matters: `outlineFile`, `outlineDir`, and `maxResponseTokens: 0`
+  // all treat 0 as unlimited. Passing 0 straight into `fitToBudget` silently
+  // dropped every line of `find` and `map` (relate mode), contradicting the
+  // rest of the API.
+  const fx = await buildFixture(REPO);
+  try {
+    const findRes = await toolCall(fx.root, 'find', { query: 'findUser', budget: 0 });
+    assert.ok(!findRes.isError);
+    assert.match(findRes.content[0].text, /findUser/);
+    assert.ok(!/more lines/.test(findRes.content[0].text), 'no truncation under budget: 0');
+
+    const mapPathRes = await toolCall(fx.root, 'map', { path: 'src/db.js', budget: 0 });
+    assert.ok(!mapPathRes.isError);
+    assert.match(mapPathRes.content[0].text, /findUser/);
+
+    const mapSymRes = await toolCall(fx.root, 'map', { symbol: 'findUser', direction: 'callers', budget: 0 });
+    assert.ok(!mapSymRes.isError);
+    assert.match(mapSymRes.content[0].text, /handleLogin/);
+    assert.ok(!/more \(raise budget\)/.test(mapSymRes.content[0].text), 'no truncation under budget: 0');
+  } finally { fx.cleanup(); }
+});

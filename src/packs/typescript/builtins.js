@@ -43,9 +43,10 @@ export const METHODS = new Set([
   // Array
   'at', 'concat', 'copyWithin', 'entries', 'every', 'fill', 'filter', 'find',
   'findIndex', 'findLast', 'findLastIndex', 'flat', 'flatMap', 'forEach',
-  'includes', 'indexOf', 'join', 'keys', 'lastIndexOf', 'map', 'pop', 'push',
-  'reduce', 'reduceRight', 'reverse', 'shift', 'slice', 'some', 'sort',
-  'splice', 'unshift', 'values', 'toSorted', 'toReversed', 'with',
+  'from', 'includes', 'indexOf', 'isArray', 'join', 'keys', 'lastIndexOf',
+  'map', 'pop', 'push', 'reduce', 'reduceRight', 'reverse', 'shift', 'slice',
+  'some', 'sort', 'splice', 'unshift', 'values', 'toSorted', 'toReversed',
+  'with',
 
   // String
   'charAt', 'charCodeAt', 'codePointAt', 'endsWith', 'localeCompare', 'match',
@@ -54,9 +55,10 @@ export const METHODS = new Set([
   'toLowerCase', 'toUpperCase', 'trim', 'trimEnd', 'trimStart', 'raw',
 
   // Object / Reflect
-  'assign', 'create', 'defineProperty', 'freeze', 'fromEntries',
-  'getOwnPropertyNames', 'getPrototypeOf', 'hasOwn', 'hasOwnProperty', 'is',
-  'isFrozen', 'setPrototypeOf',
+  'assign', 'create', 'defineProperties', 'defineProperty', 'freeze',
+  'fromEntries', 'getOwnPropertyDescriptor', 'getOwnPropertyNames',
+  'getPrototypeOf', 'hasOwn', 'hasOwnProperty', 'is', 'isFrozen', 'isSealed',
+  'seal', 'setPrototypeOf',
 
   // Map / Set / WeakMap
   'add', 'clear', 'delete', 'get', 'has', 'set',
@@ -66,16 +68,24 @@ export const METHODS = new Set([
   'then',
 
   // Number / Math / JSON / Date
-  'abs', 'ceil', 'floor', 'max', 'min', 'pow', 'random', 'round', 'sign',
-  'sqrt', 'trunc', 'toFixed', 'toPrecision', 'parse', 'stringify',
-  'toISOString', 'toJSON', 'getTime', 'now',
+  'abs', 'ceil', 'floor', 'isInteger', 'isSafeInteger', 'max', 'min', 'pow',
+  'random', 'round', 'sign', 'sqrt', 'trunc', 'toFixed', 'toPrecision',
+  'parse', 'stringify', 'toISOString', 'toJSON', 'toLocaleString',
+  'toLocaleTimeString', 'getTime', 'now',
+
+  // Buffer / TypedArray / Crypto
+  'alloc', 'allocUnsafe', 'byteLength', 'digest', 'isBuffer', 'readFloatLE',
+  'subarray', 'update', 'writeFloatLE',
 
   // Function / RegExp / iterator protocol
   'apply', 'bind', 'call', 'exec', 'test', 'toString', 'valueOf', 'next',
 
-  // Node host objects that appear constantly: process.*, stream.*, console.*.
-  'cwd', 'exit', 'on', 'once', 'off', 'emit', 'write', 'end', 'pipe',
-  'log', 'warn', 'error', 'info', 'debug', 'trace', 'nextTick',
+  // Node & Web host objects: process.*, stream.*, fs.Stats.*, fetch/Abort/Worker, console.*.
+  'abort', 'arrayBuffer', 'clone', 'cwd', 'destroy', 'emit', 'emitWarning',
+  'end', 'exit', 'isDirectory', 'isFile', 'isSymbolicLink', 'json', 'off',
+  'on', 'once', 'pause', 'pipe', 'postMessage', 'resume', 'terminate', 'text',
+  'timeout', 'write', 'log', 'warn', 'error', 'info', 'debug', 'trace',
+  'nextTick',
 ]);
 
 export default { globals: GLOBALS, methods: METHODS, package: 'javascript' };

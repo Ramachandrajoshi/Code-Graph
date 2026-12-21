@@ -1114,3 +1114,66 @@ test('index report shows skipped-by-reason; doctor shows skips, unresolved, quer
     assert.match(doc, /queries so far returned/, 'doctor reports recorded query cost');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+// ---------------------------------------------------------------------------
+// Phase 2 parity fixes: --budget 0, read location normalization/clamping,
+// find --path normalization, and graph ambiguity disclosure.
+// ---------------------------------------------------------------------------
+
+test('find --budget 0 and graph --budget 0 mean unlimited, not zero lines', opts, () => {
+  // Why this matters: `map` and `read` treated `--budget 0` as unlimited while
+  // `find` and `graph` passed `0` straight to `fitToBudget`, dropping every
+  // single line of output.
+  const root = setup();
+  try {
+    const findOut = run(root, ['find', 'findUser', '--budget', '0']);
+    assert.match(findOut, /findUser/, 'find --budget 0 returns hits instead of dropping all lines');
+    assert.ok(!/more lines/.test(findOut), 'no truncation notice under --budget 0');
+
+    const graphOut = run(root, ['graph', 'findUser', '--budget', '0']);
+    assert.match(graphOut, /handleLogin/, 'graph --budget 0 returns callers instead of dropping all lines');
+    assert.ok(!/raise --budget/.test(graphOut), 'no truncation notice under --budget 0');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('find --path normalizes ./ prefix and trailing slash in both default and --json modes', opts, () => {
+  // Why this matters: unnormalized `./src/` failed prefix matching against
+  // repo-relative indexed paths (`src/...`), returning empty results.
+  const root = setup();
+  try {
+    const textOut = run(root, ['find', 'findUser', '--path', './src/']);
+    assert.match(textOut, /findUser/);
+
+    const jsonOut = JSON.parse(run(root, ['find', 'findUser', '--path', './src/', '--json']));
+    assert.ok(jsonOut.some((h) => h.qname.includes('findUser')), '--json mode normalizes --path too');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('read normalizes ./ prefix and clamps line 0 safely to line 1', opts, () => {
+  // Why this matters: `./src/db.js:2-3` failed exact path lookup in SQLite,
+  // and `:0-2` passed `-1` into Array.prototype.slice(), returning the last
+  // line of the file instead of starting at line 1.
+  const root = setup();
+  try {
+    const dotSlash = run(root, ['read', './src/db.js:2-3']);
+    assert.match(dotSlash, /src\/db\.js:2-3/);
+    assert.match(dotSlash, /Finds a user by id/);
+
+    const zeroStart = run(root, ['read', 'src/db.js:0-2']);
+    assert.match(zeroStart, /src\/db\.js:1-2/, 'line 0 clamps to line 1');
+    assert.match(zeroStart, /Finds a user by id/, 'reads from the top of the file, not slice(-1)');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('graph on an ambiguous bare symbol announces the other matching symbols', opts, () => {
+  // Why this matters: silently picking one of several same-named symbols makes
+  // the caller list look exhaustive for the wrong function (AGENTS.md: never
+  // guess silently). Must match the MCP toolGraph ambiguity disclosure.
+  const root = setupFiles(AMBIG);
+  try {
+    const output = run(root, ['graph', 'helper']);
+    assert.match(output, /1 other symbol matching 'helper':/, 'announces the other candidate');
+    assert.match(output, /src[\\/]b\.js:1/, 'names its file and line');
+    assert.match(output, /pass the qualified name to choose/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

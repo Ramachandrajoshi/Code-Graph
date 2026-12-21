@@ -106,8 +106,12 @@ export default {
     const ns = String(spec).trim();
     if (!ns) return null;
 
-    const owner = ctx.findNamespace?.(ns);
-    if (owner) return { file: owner };
+    let owners = ctx.findNamespaces?.(ns);
+    if (!owners) {
+      const owner = ctx.findNamespace?.(ns);
+      owners = owner ? [owner] : [];
+    }
+    if (owners.length) return { file: owners[0], files: owners, wildcard: true };
 
     const head = ns.split('.')[0];
     if (head === 'System' || head === 'Microsoft') {

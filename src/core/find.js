@@ -37,7 +37,10 @@ function quoted(query) {
  */
 export async function find(store, config, args) {
   const query = String(args.query ?? '').trim();
-  const filters = { kind: args.kind ?? null, lang: args.lang ?? null, path: args.path ?? null };
+  const path = args.path
+    ? String(args.path).replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '') || null
+    : null;
+  const filters = { kind: args.kind ?? null, lang: args.lang ?? null, path };
   const textOpts = { path: filters.path, lang: filters.lang, limit: args.limit ?? 40 };
 
   const literal = quoted(query);

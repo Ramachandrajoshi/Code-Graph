@@ -418,3 +418,26 @@ test('_backfillFts indexes nodes from an FTS-less build on the first FTS5 open',
     }
   }
 });
+
+test('file-backed Store sets PRAGMA busy_timeout so concurrent writers wait', async () => {
+  // Without busy_timeout, SQLite fails immediately with SQLITE_BUSY whenever
+  // watch mode, git hooks, and parallel MCP/CLI queries contend for a write
+  // lock. File-backed stores must wait before giving up.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cgraph-store-busy-'));
+  const file = path.join(dir, 'index.db');
+  try {
+    const store = await Store.open(file);
+    const row = store.get('PRAGMA busy_timeout');
+    assert.ok(row && row.timeout > 0, `expected busy_timeout > 0, got ${JSON.stringify(row)}`);
+    store.close();
+  } finally {
+    try {
+      fs.rmSync(dir, {
+        recursive: true, force: true,
+        maxRetries: 5, retryDelay: 20, retryOnEperm: true,
+      });
+    } catch {
+      // Ignore: cleanup only.
+    }
+  }
+});

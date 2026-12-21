@@ -82,6 +82,28 @@ test('nests types inside their namespace', opts, async () => {
   } finally { fx.cleanup(); }
 });
 
+test('file-scoped namespaces nest types and resolve using directives', opts, async () => {
+  // C# 10+ uses `namespace Foo.Bar;` without braces in most modern files.
+  // Without capturing file_scoped_namespace_declaration, every type sat at
+  // file root and `using MyApp.Services;` fell through as an external package.
+  const fx = await buildFixture({
+    'App.csproj': CSPROJ,
+    'src/Svc.cs': 'namespace MyApp.Services;\n\npublic class Svc { public void Go() {} }\n',
+    'src/App.cs': 'using MyApp.Services;\n\nnamespace MyApp.Web;\n\npublic class App { public void Run() { new Svc().Go(); } }\n',
+  });
+  try {
+    const svc = fx.node('Svc');
+    const parent = fx.store.get('SELECT name, kind, visibility FROM nodes WHERE id = ?', svc.parent_id);
+    assert.equal(parent.name, 'MyApp.Services');
+    assert.equal(parent.kind, 'module');
+    assert.equal(parent.visibility, null);
+
+    const imp = fx.importOf('src/App.cs', 'MyApp.Services');
+    assert.equal(imp.resolved_path, 'src/Svc.cs',
+      'using MyApp.Services; must resolve to the file-scoped namespace file');
+  } finally { fx.cleanup(); }
+});
+
 test('captures signatures without folding in attributes', opts, async () => {
   const fx = await buildFixture({
     'App.csproj': CSPROJ,

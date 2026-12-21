@@ -23,7 +23,7 @@ export async function run(args) {
     const filters = {
       kind: args.kind ?? null,
       lang: args.lang ?? null,
-      path: args.path ?? null,
+      path: args.path ? normalizePath(args.path) || null : null,
       limit: args.limit,
     };
 
@@ -52,7 +52,8 @@ export async function run(args) {
     const lines = args.verbose && answer.mode === 'symbols'
       ? renderHits(answer.hits, { showWhy: true })
       : answer.lines;
-    const budget = args.budget ?? config.defaultBudget;
+    const rawBudget = args.budget ?? config.defaultBudget;
+    const budget = rawBudget > 0 ? rawBudget : null;
     const fitted = fitToBudget(lines, budget);
 
     for (const line of fitted.lines) out(line);
@@ -70,6 +71,10 @@ export async function run(args) {
   } finally {
     store.close();
   }
+}
+
+function normalizePath(p) {
+  return String(p).replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
 }
 
 function help() {

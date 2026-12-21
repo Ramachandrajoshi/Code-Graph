@@ -61,9 +61,9 @@ export async function createServer({ root, version }) {
         await refresher.maybe();
 
         switch (name) {
-          case 'map':    return toolMap(store, config, withCeiling(args, config), ledger);
-          case 'find':   return await toolFind(store, config, withCeiling(args, config), ledger);
-          case 'similar': return await toolSimilar(store, config, args);
+          case 'map':     return toolMap(store, config, withCeiling(args, config), ledger);
+          case 'find':    return await toolFind(store, config, withCeiling(args, config), ledger);
+          case 'similar': return await toolSimilar(store, config, withCeiling(args, config), ledger);
           default:
             return errorResult(`Unknown tool '${name}'.`);
         }
@@ -117,11 +117,20 @@ class Refresher {
     if (Date.now() - this.lastCheck < throttle) return null;
 
     const started = Date.now();
-    this.inFlight = this._run().finally(() => {
-      this.lastCheck = Date.now();
-      this.lastScanMs = this.lastCheck - started;
-      this.inFlight = null;
-    });
+    let scanMs;
+    this.inFlight = this._run()
+      .then((stats) => {
+        // Measure throttle from the scan phase, not total parse+resolve time,
+        // so a heavy branch-switch re-index does not freeze auto-refresh for 5x
+        // the re-index duration when subsequent scans take <200ms.
+        scanMs = stats?.phases?.scan;
+        return stats;
+      })
+      .finally(() => {
+        this.lastCheck = Date.now();
+        this.lastScanMs = typeof scanMs === 'number' ? scanMs : this.lastCheck - started;
+        this.inFlight = null;
+      });
     return this.inFlight;
   }
 
@@ -158,7 +167,9 @@ class Refresher {
 // ceiling (config.maxResponseTokens), set where the client would otherwise
 // truncate for us without saying so — and every cut it makes is announced.
 function budgetOf(args) {
-  return args.budget ?? null;
+  // 0 means unlimited, matching outlineFile/outlineDir/maxResponseTokens: 0.
+  // Passing 0 into fitToBudget would drop every line.
+  return args?.budget > 0 ? args.budget : null;
 }
 
 /** Apply the response ceiling when the caller chose no budget of their own. */
@@ -171,6 +182,9 @@ function withCeiling(args, config) {
 function toolMap(store, config, args, ledger) {
   // One tool, two modes: a symbol routes to relationships, a path (or nothing)
   // routes to a structural outline.
+  if (args.path && args.symbol) {
+    return errorResult('Pass either `path` or `symbol` to `map`, not both.');
+  }
   if (args.symbol) return toolGraph(store, config, args, ledger);
 
   const target = normalizePath(args.path ?? '');
@@ -184,11 +198,17 @@ function toolMap(store, config, args, ledger) {
     : outlineDir(store, target, { depth: args.depth ?? 1, budget: budgetOf(args) });
 
   // A path that is neither a file nor a directory prefix is usually a wrong
-  // guess at the layout. Saying so, and offering the parent, is cheaper than
-  // letting the agent probe three more times.
+  // guess at the layout. Saying so, and offering the nearest indexed parent,
+  // is cheaper than letting the agent probe three more times.
   if (!file && result.lines[0]?.startsWith('no indexed files')) {
-    const parent = target.includes('/') ? target.slice(0, target.lastIndexOf('/')) : '';
-    const alt = outlineDir(store, parent, { depth: 1, budget: budgetOf(args) });
+    let parent = target;
+    let alt;
+    while (parent) {
+      parent = parent.includes('/') ? parent.slice(0, parent.lastIndexOf('/')) : '';
+      alt = outlineDir(store, parent, { depth: 1, budget: budgetOf(args) });
+      if (!alt.lines[0]?.startsWith('no indexed files')) break;
+    }
+    if (!alt) alt = outlineDir(store, '', { depth: 1, budget: budgetOf(args) });
     return textResult(
       `No file or directory '${target}'.\n\nNearest indexed level (${parent || '.'}):\n` +
         alt.lines.join('\n')
@@ -234,12 +254,8 @@ function toolGraph(store, config, args, ledger) {
   // Several symbols share this name and one had to be chosen. Answering for
   // the top-ranked one without saying so reads as "this is the only one" —
   // and the agent then reasons about callers of the wrong function.
-  const others = matches.slice(1).filter((m) => m.id !== node.id);
-  const ambiguity = others.length
-    ? `(${others.length === 2 ? 'at least ' : ''}${others.length} other symbol${others.length > 1 ? 's' : ''} matching '${args.symbol}': ` +
-      others.map((m) => `${displayName(m)} ${m.path}:${m.start_line}`).join(', ') +
-      ' — pass the qualified name to choose)'
-    : null;
+  const ambiguity = formatAmbiguity(args.symbol, node, matches);
+  let destAmbiguity = null;
 
   if (direction === 'callers') {
     const rows = callers(store, node.id, { limit: 60, minConfidence: args.exact ? 'EXACT' : null });
@@ -275,8 +291,13 @@ function toolGraph(store, config, args, ledger) {
     if (result.truncated) lines.push('', '(truncated — this symbol is central)');
   } else if (direction === 'path') {
     if (!args.to) return errorResult('direction="path" requires a `to` symbol.');
-    const destMatches = findSymbol(store, args.to, { limit: 1 });
-    if (!destMatches.length) return errorResult(`No symbol named '${args.to}'.`);
+    const destMatches = findSymbol(store, args.to, { limit: 3 });
+    if (!destMatches.length) {
+      return errorResult(
+        `No symbol named '${args.to}'.\n\n` + formatSuggestions(store, args.to)
+      );
+    }
+    destAmbiguity = formatAmbiguity(args.to, destMatches[0], destMatches);
     const ids = shortestPath(store, node.id, destMatches[0].id, { maxDepth: args.depth ?? 8 });
     if (!ids) {
       lines.push(`No call path from ${node.qname} to ${destMatches[0].qname}.`);
@@ -309,6 +330,7 @@ function toolGraph(store, config, args, ledger) {
   }
 
   if (ambiguity) lines.push('', ambiguity);
+  if (destAmbiguity) lines.push('', destAmbiguity);
 
   const fitted = fitToBudget(lines, budgetOf(args));
   ledger.record('graph', fitted.tokens, 0);
@@ -317,7 +339,7 @@ function toolGraph(store, config, args, ledger) {
   return textResult(text + staleness(store));
 }
 
-async function toolSimilar(store, config, args) {
+async function toolSimilar(store, config, args, ledger) {
   if (!config.embeddings?.enabled) {
     return errorResult(
       'Semantic search is not configured. Enable embeddings in .cgraph/config.json, ' +
@@ -333,10 +355,29 @@ async function toolSimilar(store, config, args) {
   const lines = hits.map(
     (h, i) => `${String(i + 1).padStart(2)} ${displayName(h)}  ${h.path}:${h.start_line}  ${h.score.toFixed(3)}`
   );
-  return textResult(lines.join('\n') || 'no matches');
+  if (!lines.length) {
+    ledger.record('similar', 0);
+    return textResult('no matches' + staleness(store));
+  }
+
+  const fitted = fitToBudget(lines, budgetOf(args));
+  ledger.record('similar', fitted.tokens);
+  let text = fitted.lines.join('\n');
+  if (fitted.dropped) text += (text ? '\n' : '') + `... ${fitted.dropped} more lines (raise budget)`;
+  return textResult(text + staleness(store));
 }
 
 // ---------------------------------------------------------------- helpers
+
+function formatAmbiguity(query, chosen, matches) {
+  const others = matches.slice(1).filter((m) => m.id !== chosen.id);
+  if (!others.length) return null;
+  return (
+    `(${others.length === 2 ? 'at least ' : ''}${others.length} other symbol${others.length > 1 ? 's' : ''} matching '${query}': ` +
+    others.map((m) => `${displayName(m)} ${m.path}:${m.start_line}`).join(', ') +
+    ' — pass the qualified name to choose)'
+  );
+}
 
 /**
  * A short staleness note, appended to answers when the index has drifted.

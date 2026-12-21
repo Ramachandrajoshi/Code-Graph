@@ -314,3 +314,82 @@ test('same-range, different-name definitions get a deterministic parent', opts, 
     assert.ok(n.startByte >= p.startByte && n.endByte <= p.endByte, `${n.name} escapes its parent`);
   }
 });
+
+test('JS/TS shorthand object properties do not swallow sibling members', opts, async () => {
+  // Regression guard for placing @definition.field on the enclosing (object)
+  // rather than on (shorthand_property_identifier): the shorthand field got the
+  // entire object literal's byte range and silently adopted every sibling field
+  // and method inside the object as its children.
+  const src = `
+const api = {
+  create,
+  destroy,
+  version: 1,
+  run: () => 42,
+};
+`;
+  for (const file of ['a.js', 'a.ts']) {
+    const { nodes } = await parse(file, src);
+    const api = nodes.find((n) => n.name === 'api');
+    const create = nodes.find((n) => n.name === 'create');
+    const destroy = nodes.find((n) => n.name === 'destroy');
+    const version = nodes.find((n) => n.name === 'version');
+    const run = nodes.find((n) => n.name === 'run');
+
+    assert.ok(api && create && destroy && version && run, `${file}: all members should be extracted`);
+    assert.equal(nodes[create.parentIndex].name, 'api', `${file}: create belongs to api`);
+    assert.equal(nodes[destroy.parentIndex].name, 'api', `${file}: destroy must not nest under create`);
+    assert.equal(nodes[version.parentIndex].name, 'api', `${file}: version must not nest under create`);
+    assert.equal(nodes[run.parentIndex].name, 'api', `${file}: run method must not nest under create`);
+  }
+});
+
+test('TS docComment handles stacked modifiers, decorators, and plain comments', opts, async () => {
+  // Regression guard for three JSDoc defects:
+  // 1. A single-token modifier regex failed on `export default async`, falling
+  //    back or losing the JSDoc.
+  // 2. Decorators between the JSDoc and `export class` blocked doc lookup.
+  // 3. `lastIndexOf('/**')` without a `*/` barrier jumped over code from a
+  //    plain `/* ... */` comment to an earlier `/** ... */` block.
+  const { nodes } = await parse('a.ts', `
+/**
+ * Runs the pipeline.
+ * @param x input
+ */
+export default async function run(x: number) { return x; }
+
+/**
+ * Decorated service.
+ * @internal
+ */
+@Injectable()
+export class Service {}
+
+/* Plain comment, not JSDoc */
+export function afterPlain() {}
+`);
+  const run = nodes.find((n) => n.name === 'run');
+  const service = nodes.find((n) => n.name === 'Service');
+  const afterPlain = nodes.find((n) => n.name === 'afterPlain');
+
+  assert.equal(run.doc, 'Runs the pipeline.');
+  assert.equal(service.doc, 'Decorated service.');
+  assert.ok(!afterPlain.doc?.includes('Decorated service'), 'plain comment must not jump back to an earlier JSDoc');
+});
+
+test('inline class members do not steal the enclosing class doc comment', opts, async () => {
+  // Regression guard for same-line doc bleed: when a field or method is
+  // written on the same line as its class header, linesAbove() looked above
+  // the class line and attributed the class's JSDoc to the inline member too.
+  const { nodes } = await parse('a.ts', `
+/**
+ * Configuration container.
+ */
+export class Config { public static readonly retries = 3; }
+`);
+  const cls = nodes.find((n) => n.name === 'Config');
+  const retries = nodes.find((n) => n.name === 'retries');
+
+  assert.equal(cls.doc, 'Configuration container.');
+  assert.equal(retries.doc, null, 'same-line member after `{` must not inherit the class doc');
+});

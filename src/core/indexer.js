@@ -182,6 +182,7 @@ export class Indexer {
 
     let pending = [];
     let pendingChars = 0;
+    const mtimeUpdates = [];
 
     // Reads in flight, by position in `entries`. A failed read resolves to
     // null rather than rejecting, so an abandoned one is never unhandled.
@@ -233,10 +234,17 @@ export class Indexer {
         const prior = known.get(file.rel);
         const unchanged = !force && this._isUnchanged(prior, file);
 
+        // A touched file whose content hash still matches failed the stat fast
+        // path once; record its new mtime so future runs skip reading it again.
+        if (unchanged && !dryRun && prior && prior.mtime !== file.mtime) {
+          mtimeUpdates.push([file.mtime, prior.id]);
+        }
+
         if (file.skipReason) {
           stats.skipped++;
           bump(stats.bySkip, file.skipReason);
           if (!dryRun && !unchanged) {
+            if (prior?.parsed === 1) stats.changed++;
             this._queueStub(file);
             if (this._stubs.length >= STUB_BATCH) await dispatch([]);
           }
@@ -249,6 +257,7 @@ export class Indexer {
           stats.skipped++;
           bump(stats.bySkip, 'no-language');
           if (!dryRun && !unchanged) {
+            if (prior?.parsed === 1) stats.changed++;
             this._queueStub({ ...file, skipReason: 'no-language' });
             if (this._stubs.length >= STUB_BATCH) await dispatch([]);
           }
@@ -304,6 +313,13 @@ export class Indexer {
     stats.phases.index = Date.now() - mark;
 
     if (!dryRun) {
+      if (mtimeUpdates.length) {
+        this.store.transaction(() => {
+          const updateMtime = this.store.stmt('UPDATE files SET mtime = ? WHERE id = ?');
+          for (const [mtime, id] of mtimeUpdates) updateMtime.run(mtime, id);
+        });
+      }
+
       // Evict files that disappeared from disk.
       this.store.transaction(() => {
         for (const [path, row] of known) {

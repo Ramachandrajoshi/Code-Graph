@@ -54,6 +54,7 @@ export default {
    * only if it starts with an upper-case letter. No keyword involved.
    */
   isExported(def, source) {
+    if (def.name) return /^[A-Z]/.test(def.name);
     const name = source.slice(def.startByte, def.endByte)
       .match(/(?:func|type|const|var)\s+(?:\([^)]*\)\s*)?(\w+)/)?.[1];
     return name ? /^[A-Z]/.test(name) : false;
@@ -73,10 +74,10 @@ export default {
   resolveImport(spec, fromPath, ctx) {
     const modulePath = readModulePath(ctx);
 
-    if (modulePath && spec.startsWith(modulePath)) {
+    if (modulePath && (spec === modulePath || spec.startsWith(modulePath + '/'))) {
       const rel = spec.slice(modulePath.length).replace(/^\//, '');
-      const hit = firstFileInDir(ctx, rel);
-      if (hit) return { file: hit };
+      const files = filesInDir(ctx, rel);
+      if (files.length) return { file: files[0], files };
     }
 
     // A specifier with no dot in its first segment is stdlib ("fmt", "net/http").
@@ -105,36 +106,41 @@ export default {
   },
 };
 
-/** Cache: go.mod is read once per index, not once per import. */
-let moduleCache = null;
+/** Cache: go.mod is read once per resolve pass (`ctx`), not once per import. */
+const moduleCache = new WeakMap();
 
 function readModulePath(ctx) {
-  if (moduleCache && moduleCache.root === ctx.root) return moduleCache.path;
+  const cacheable = ctx !== null && typeof ctx === 'object';
+  if (cacheable && moduleCache.has(ctx)) return moduleCache.get(ctx);
   let modulePath = null;
-  try {
-    const text = fs.readFileSync(path.join(ctx.root, 'go.mod'), 'utf8');
-    modulePath = text.match(/^\s*module\s+(\S+)/m)?.[1] ?? null;
-  } catch {
-    // No go.mod: every import is treated as external, which is correct for a
-    // loose collection of Go files.
+  if (ctx?.root) {
+    try {
+      const text = fs.readFileSync(path.join(ctx.root, 'go.mod'), 'utf8');
+      modulePath = text.match(/^\s*module\s+(\S+)/m)?.[1] ?? null;
+    } catch {
+      // No go.mod: every import is treated as external, which is correct for a
+      // loose collection of Go files.
+    }
   }
-  moduleCache = { root: ctx.root, path: modulePath };
+  if (cacheable) moduleCache.set(ctx, modulePath);
   return modulePath;
 }
 
 /**
- * Any indexed .go file directly inside `dir`.
- * A Go package is a directory, so any file in it is a valid resolution target.
+ * All indexed non-test .go files directly inside `dir`, sorted for stability.
+ * A Go package is a directory, so every non-test file in it contributes to the
+ * package's exported surface.
  */
-function firstFileInDir(ctx, dir) {
+function filesInDir(ctx, dir) {
   const prefix = dir ? `${dir}/` : '';
+  const files = [];
   for (const p of ctx.allPaths()) {
     if (!p.startsWith(prefix) || !p.endsWith('.go')) continue;
     if (p.slice(prefix.length).includes('/')) continue; // must be direct child
     if (p.endsWith('_test.go')) continue;
-    return p;
+    files.push(p);
   }
-  return null;
+  return files.sort();
 }
 
 function findBodyBrace(text) {

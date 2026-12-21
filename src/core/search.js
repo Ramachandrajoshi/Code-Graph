@@ -41,7 +41,7 @@ import { splitIdentifier, trigrams, stem } from './identifiers.js';
 const FIELD = {
   nameExact: 12,   // the whole name
   namePart: 9,     // one component word of the name
-  nameStem: 7,     // a component word starting with the query word
+  nameStem: 6,     // a component word starting with the query word
   nameSub: 5,      // somewhere inside the name
   container: 3,    // enclosing class, or the file path
   signature: 2.5,
@@ -71,7 +71,7 @@ const RANK_WEIGHT = 0.6;
  * third of the response.
  */
 const FLOOR_SPECIFIC = 0.45;
-const FLOOR_VAGUE = 0.3;
+const FLOOR_VAGUE = 0.4;
 
 /** Words that carry no search intent in a multi-word query. */
 const STOP = new Set((
@@ -80,8 +80,8 @@ const STOP = new Set((
   'there here get gets into'
 ).split(' '));
 
-/** Parent kinds that make a field a local object-literal key, not a member. */
-const LOCAL_FIELD = new Set(['function', 'method', 'field']);
+/** Parent kinds whose `field` children are real type members, not object-literal keys. */
+const TYPE_PARENT = new Set(['class', 'interface', 'type', 'enum']);
 
 /** Paths whose symbols are examples of use rather than the thing itself. */
 const SECONDARY_PATH = /(^|\/)(tests?|__tests__|specs?|__mocks__|mocks?|fixtures?|examples?|samples?|bench(marks?)?)\/|[._-](test|spec)\.[^/]+$|_test\.[^/]+$/i;
@@ -120,6 +120,7 @@ export function search(store, query, opts = {}) {
 
   propose(exactMatches(store, plan), 'exact');
   if (store.hasFts5) {
+    propose(ftsNameMatches(store, plan), 'text');
     propose(ftsMatches(store, plan, 'AND'), 'text');
     if (plan.terms.length > 1) propose(ftsMatches(store, plan, 'OR'), 'text');
   } else {
@@ -142,8 +143,10 @@ export function search(store, query, opts = {}) {
     let score = scoreNode(cand.node, plan, bodyHits);
     // The body uses this exact identifier. That is a far stronger signal than
     // its component words turning up separately, and it is the whole answer
-    // to "where is X used" for a name the index has no definition of.
-    if (users.ids.has(cand.node.id)) score = Math.max(score, FIELD.body) * 2;
+    // to "where is X used" for a name the index has no definition of. Lift
+    // body-only hits to 2x FIELD.body without doubling an already-strong name
+    // match.
+    if (users.ids.has(cand.node.id)) score = Math.max(score, FIELD.body * 2);
     if (score <= 0) continue;
     cand.score = score;
     scored.push(cand);
@@ -188,8 +191,9 @@ export function search(store, query, opts = {}) {
   let kept = filtered;
   if (!explicitLimit && filtered.length) {
     const best = filtered[0];
-    const specific = !plan.single || (best.node.name ?? '').toLowerCase() === plan.lower ||
-      (plan.leaf && best.node.name === plan.leaf);
+    const exactMatch = (best.node.name ?? '').toLowerCase() === plan.lower ||
+      Boolean(plan.leaf && best.node.name?.toLowerCase() === plan.leaf.toLowerCase());
+    const specific = !plan.single || (exactMatch && (plan.terms.length > 1 || Boolean(plan.leaf)));
     const floor = best.final * (specific ? FLOOR_SPECIFIC : FLOOR_VAGUE);
     kept = filtered.filter((h) => h.final >= floor);
   }
@@ -280,7 +284,7 @@ function inverseFrequency(store, term, total) {
     // stem, which is exactly the set the stem will be matched against.
     df = store.get(
       'SELECT COALESCE(SUM(doc), 0) AS n FROM symbols_vocab WHERE term >= ? AND term < ?',
-      term, term + '￿'
+      term, term + '\uffff'
     )?.n ?? 0;
   } catch {
     return 1;
@@ -373,13 +377,13 @@ function scoreNode(node, plan, bodyHits) {
   }
 
   if (plan.single) {
-    if (name === plan.q) score *= 2;
-    else if (nameLower === plan.lower) score *= 1.6;
-    else if (nameLower.startsWith(plan.lower)) score *= 1.2;
+    if (name === plan.q) score *= 1.5;
+    else if (nameLower === plan.lower) score *= 1.3;
+    else if (nameLower.startsWith(plan.lower)) score *= 1.1;
 
     // `Class#method`: the name matched the last segment; the qualified name
     // has to carry the rest, or this is a different symbol of the same name.
-    if (plan.leaf && name === plan.leaf) {
+    if (plan.leaf && nameLower === plan.leaf.toLowerCase()) {
       score *= node.qname.toLowerCase().includes(plan.lower) ? 3 : 0.6;
     }
   }
@@ -392,11 +396,12 @@ function scoreNode(node, plan, bodyHits) {
       node.kind !== 'interface' && node.kind !== 'type' && node.kind !== 'enum') {
     score *= 0.85;
   }
-  // A field whose parent is a function is a key in an object literal written
-  // inline — `{ recursive: true }`, a result object being returned. Indexed so
-  // that members of a namespace object resolve, but almost never what a search
-  // is for, and on a typical JavaScript file they outnumber everything else.
-  if (node.kind === 'field' && LOCAL_FIELD.has(node.parent_kind)) score *= 0.5;
+  // A field whose parent is not a type (class/interface/type/enum) is a key
+  // in an object or data literal — `{ recursive: true }`, test fixtures,
+  // config tables. Indexed so members of a namespace object resolve, but
+  // almost never what a search is for, and they would otherwise crowd out
+  // real functions and classes whose name contains the word.
+  if (node.kind === 'field' && !TYPE_PARENT.has(node.parent_kind)) score *= 0.3;
   if (SECONDARY_PATH.test(node.path)) score *= 0.85;
   if (node.is_exported) score *= 1.05;
 
@@ -445,12 +450,14 @@ function exactMatches(store, plan) {
   // `n.id` is the deterministic tiebreak (MCP spec: stable ordering improves
   // prompt-cache hits). At the LIMIT boundary SQLite may drop a different tied
   // row each run, changing the candidate SET that reaches scoring; a total order
-  // on (rank, id) makes the surviving set byte-stable.
+  // on (kind='field', rank, id) keeps real symbols ahead of object-literal keys
+  // and makes the surviving set byte-stable.
   const names = plan.leaf ? [plan.q, plan.leaf] : [plan.q];
   const rows = [];
   for (const name of names) {
     rows.push(...store.all(
-      baseSelect(`WHERE n.name = ? AND n.kind != 'module' ORDER BY n.rank DESC, n.id LIMIT 50`),
+      baseSelect(`WHERE n.name = ? AND n.kind != 'module'
+                  ORDER BY (n.kind = 'field'), n.rank DESC, n.id LIMIT 50`),
       name
     ));
   }
@@ -461,7 +468,7 @@ function prefixMatches(store, plan) {
   if (!plan.single || plan.q.length < 2) return [];
   return store.all(
     baseSelect(`WHERE n.name LIKE ? ESCAPE '\\' AND n.name != ? AND n.kind != 'module'
-                ORDER BY n.rank DESC, n.id LIMIT 50`),
+                ORDER BY (n.kind = 'field'), n.rank DESC, n.id LIMIT 50`),
     `${escapeLike(plan.q)}%`, plan.q
   );
 }
@@ -489,9 +496,41 @@ function likeMatches(store, plan) {
 
   return store.all(
     baseSelect(`WHERE n.kind != 'module' AND (${clauses.join(' OR ')})
-                ORDER BY n.rank DESC, n.id LIMIT 200`),
+                ORDER BY (n.kind = 'field'), n.rank DESC, n.id LIMIT 200`),
     ...params
   );
+}
+
+/**
+ * Full-text candidates scoped strictly to symbol names and split identifier
+ * parts (`name` and `parts` columns).
+ *
+ * For common words ("file", "name", "search", "path"), searching all six FTS
+ * columns can fill the LIMIT with body/signature/doc hits before reaching
+ * compound-named functions whose `parts` contain the word. Querying `{name
+ * parts}` directly guarantees name-part matches always enter scoring.
+ */
+function ftsNameMatches(store, plan) {
+  const terms = plan.terms
+    .map((t) => t.stem.replace(/[^\p{L}\p{N}_]/gu, ''))
+    .filter((t) => t.length >= 2);
+  if (!terms.length) return [];
+
+  const expr = `{name parts} : (${terms.map((t) => `"${t}"*`).join(' AND ')})`;
+  try {
+    return store.all(
+      `SELECT ${COLUMNS}
+         FROM symbols_fts s
+         JOIN fts_map m ON m.rowid = s.rowid
+         JOIN nodes n ON n.id = m.node_id
+         JOIN files f ON f.id = n.file_id ${PARENT}
+        WHERE symbols_fts MATCH ? AND n.kind != 'module'
+        ORDER BY (n.kind = 'field'), ${BM25}, n.rank DESC, n.id LIMIT 150`,
+      expr
+    );
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -653,7 +692,7 @@ function trigramMatches(store, plan) {
       WHERE t.tri IN (${holes}) AND n.kind != 'module'
       GROUP BY n.id
      HAVING COUNT(DISTINCT t.tri) >= ?
-      ORDER BY COUNT(DISTINCT t.tri) DESC, n.rank DESC, n.id
+      ORDER BY COUNT(DISTINCT t.tri) DESC, (n.kind = 'field'), n.rank DESC, n.id
       LIMIT 40`,
     ...tris, threshold
   );

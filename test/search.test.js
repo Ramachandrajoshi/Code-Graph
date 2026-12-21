@@ -592,3 +592,114 @@ test('ranking an empty graph does not crash', opts, async () => {
     assert.doesNotThrow(() => computeRanks(fx.store));
   } finally { fx.cleanup(); }
 });
+
+// ------------------------------------------------- partial-name & scoring fixes
+
+test('partial-name search ranks real functions above object-literal fields and stem-only matches', opts, async () => {
+  // Why it matters:
+  // 1) Object-literal keys inside const tables / module scope previously got
+  //    exact-name scores higher than real functions containing the word, so
+  //    searching "grammar" returned 12 table fields and hid resolveGrammar.
+  // 2) A stem-only prefix match ("report" for "repo") previously outranked a
+  //    whole-word identifier part ("benchmarkRepo").
+  // 3) identifierUsers previously doubled the score of exact matches whose body
+  //    mentioned their own name, pushing the floor above compound matches.
+  const fx = await buildFixture({
+    'package.json': '{"name":"t"}',
+    'src/langs.js': [
+      'export const LANGS = [',
+      '  { id: "a", grammar: "a" },',
+      '  { id: "b", grammar: "b" },',
+      '  { id: "c", grammar: "c" },',
+      '  { id: "d", grammar: "d" },',
+      '];',
+      'export function resolveGrammar(id) { return id; }',
+      'export function report(x) { return x; }',
+      'export function benchmarkRepo(dir) { return dir; }',
+      'export function search(q) { return q && search.name; }',
+      'export function textSearch(q) { return q; }',
+      '',
+    ].join('\n'),
+  });
+  try {
+    const grammarHits = search(fx.store, 'grammar');
+    assert.equal(
+      grammarHits[0].node.name, 'resolveGrammar',
+      `real function resolveGrammar must outrank object-literal fields; got ${grammarHits.map((h) => `${h.node.name}(${h.node.kind})`)}`
+    );
+
+    const repoHits = search(fx.store, 'repo');
+    assert.equal(
+      repoHits[0].node.name, 'benchmarkRepo',
+      `whole-word name part benchmarkRepo must outrank stem-only prefix match report; got ${repoHits.map((h) => h.node.name)}`
+    );
+
+    const searchHits = search(fx.store, 'search');
+    const searchNames = searchHits.map((h) => h.node.name);
+    assert.equal(searchNames[0], 'search', 'exact match still ranks first');
+    assert.ok(
+      searchNames.includes('textSearch'),
+      `compound function textSearch must not be cut by an inflated exact/uses floor; got ${searchNames}`
+    );
+  } finally { fx.cleanup(); }
+});
+
+test('case-insensitive qualified query matches the leaf member', opts, async () => {
+  // Why it matters: the plan.leaf checks compared exact case, so querying
+  // `client#connect` or `Client#CONNECT` missed the qualified boost and floor.
+  const fx = await buildFixture({
+    'package.json': '{"name":"t"}',
+    'src/client.js': [
+      'export class Client { Connect() { return 1; } Disconnect() { return 2; } }',
+      'export class Other { Connect() { return 3; } }',
+      '',
+    ].join('\n'),
+  });
+  try {
+    const hits = search(fx.store, 'client#connect');
+    assert.ok(hits.length >= 1);
+    assert.equal(hits[0].node.qname, 'src/client.js::Client#Connect');
+    assert.ok(
+      !hits.some((h) => h.node.qname.includes('Other#Connect')),
+      'qualified leaf match should tighten the floor and drop unrelated members'
+    );
+  } finally { fx.cleanup(); }
+});
+
+test('common-word partial query still surfaces name-part functions over hundreds of body hits', async (t) => {
+  // Why it matters: when >150 functions mention a common word ("file") in their
+  // bodies, the all-column FTS5 query filled its LIMIT 150 before reaching
+  // compound-named functions matching in `parts`. Dedicated `{name parts}`
+  // candidate retrieval ensures name-part matches always enter scoring.
+  const { Store } = await import('../src/core/store.js');
+  const store = await Store.memory();
+  try {
+    if (!store.hasFts5) return t.skip('FTS5 not available');
+    const fileId = store.upsertFile({
+      path: 'src/many.js', lang: 'javascript', pack: 'javascript',
+      hash: 'h', mtime: 1, size: 1, loc: 400, tok: 4000, parsed: 1,
+    });
+    for (let i = 0; i < 180; i++) {
+      store.insertNode({
+        fileId, kind: 'function', name: `workerTask${i}`,
+        qname: `src/many.js::workerTask${i}`,
+        startLine: i * 2 + 1, endLine: i * 2 + 2, startByte: i * 20, endByte: i * 20 + 19,
+        signature: `workerTask${i}(file)`,
+        doc: 'Touches a file handle.',
+        body: 'file file file file read write',
+      });
+    }
+    store.insertNode({
+      fileId, kind: 'function', name: 'outlineFile',
+      qname: 'src/many.js::outlineFile',
+      startLine: 390, endLine: 395, startByte: 3900, endByte: 3950,
+      signature: 'outlineFile(store)',
+      doc: 'Renders a structural summary.',
+      body: 'nodes depth lines',
+      isExported: true,
+    });
+
+    const hits = search(store, 'file');
+    assert.equal(hits[0].node.name, 'outlineFile', 'name-part match must not be evicted by body hits');
+  } finally { store.close(); }
+});

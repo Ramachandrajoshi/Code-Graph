@@ -134,7 +134,7 @@ test('CAPTURES documents the vocabulary the extractor understands', () => {
 // web-tree-sitter version (see the comment in src/packs/yaml/index.js), so
 // it is not registered in BUILTIN either.
 const BUILTIN_IDS = ['typescript', 'javascript', 'python', 'go', 'rust', 'java',
-  'json', 'css', 'html', 'bash'];
+  'csharp', 'json', 'css', 'html', 'bash'];
 
 test('every builtin pack passes its own validation', opts, async () => {
   for (const id of BUILTIN_IDS) {
@@ -213,6 +213,114 @@ test('a struct is not emitted twice as class and type', opts, async () => {
     const rows = fx.store.all("SELECT kind FROM nodes WHERE name = 'User'");
     assert.equal(rows.length, 1, `User should appear once, got ${rows.map((r) => r.kind)}`);
     assert.equal(rows[0].kind, 'class', 'the more specific classification wins');
+  } finally { fx.cleanup(); }
+});
+
+test('Go grouped const/var/type blocks keep siblings separate and preserve export status', opts, async () => {
+  // Regression guard for anchoring @definition on type_declaration /
+  // const_declaration / var_declaration instead of their *_spec children:
+  // grouped blocks gave every member the whole block's range, nesting B under
+  // A and breaking isExported() once specs no longer began with `const`/`type`.
+  const fx = await buildFixture({
+    'go.mod': 'module m\n',
+    'a.go': `package a
+
+const (
+	Alpha = 1
+	beta  = 2
+)
+
+var (
+	Global = "x"
+	local  = "y"
+)
+
+type (
+	Server struct { Addr string }
+	client struct { addr string }
+)
+
+func (s *Server) Start() {}
+func (c *client) Start() {}
+`,
+  });
+  try {
+    for (const name of ['Alpha', 'beta', 'Global', 'local', 'Server', 'client']) {
+      const n = fx.node(name);
+      const parent = fx.store.get('SELECT kind FROM nodes WHERE id = ?', n.parent_id);
+      assert.equal(parent.kind, 'module', `${name} must sit directly under module, not under an earlier sibling`);
+    }
+    assert.equal(fx.node('Alpha').is_exported, 1);
+    assert.equal(fx.node('beta').is_exported, 0);
+    assert.equal(fx.node('Global').is_exported, 1);
+    assert.equal(fx.node('local').is_exported, 0);
+    assert.equal(fx.node('Server').is_exported, 1);
+    assert.equal(fx.node('client').is_exported, 0);
+
+    // Receiver methods must include their receiver in qname so Server#Start
+    // and client#Start remain distinct instead of colliding as `a.go::Start`.
+    const starts = fx.store.all("SELECT qname FROM nodes WHERE name = 'Start' ORDER BY qname");
+    assert.deepEqual(
+      starts.map((r) => r.qname),
+      ['a.go::Server#Start', 'a.go::client#Start']
+    );
+  } finally { fx.cleanup(); }
+});
+
+test('Go multi-file package resolveImport returns all non-test package files', opts, async () => {
+  // Go packages span all non-test .go files in a directory; returning only a
+  // single file left symbols defined in sibling files unresolvable via imports.
+  const goPack = (await import('../src/packs/go/index.js')).default;
+  const root = tempTree({ 'go.mod': 'module github.com/acme/proj\n' });
+  try {
+    const ctx = makeTestContext({
+      root,
+      files: [
+        'internal/db/users.go',
+        'internal/db/conn.go',
+        'internal/db/conn_test.go',
+        'internal/db/sub/nested.go',
+      ],
+    });
+    const resolved = goPack.resolveImport('github.com/acme/proj/internal/db', 'main.go', ctx);
+    assert.equal(resolved.file, 'internal/db/conn.go');
+    assert.deepEqual(resolved.files, ['internal/db/conn.go', 'internal/db/users.go']);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('Rust captures aliased and nested items inside use_list', opts, async () => {
+  // Without use_as_clause and scoped_identifier patterns inside use_list,
+  // `use crate::db::{find_user as lookup}` and `use std::{collections::HashMap}`
+  // dropped the bound names and broke cross-file resolution for aliased imports.
+  const fx = await buildFixture({
+    'Cargo.toml': '[package]\nname = "p"\n',
+    'src/db.rs': 'pub fn find_user(_id: &str) -> Option<String> { None }\n',
+    'src/main.rs': `mod db;
+use crate::db::{find_user as lookup};
+use std::{collections::HashMap, fs::File as FsFile};
+
+fn main() { lookup("x"); }
+`,
+  });
+  try {
+    const rows = fx.store.all(
+      `SELECT i.spec, i.symbol, i.alias
+         FROM imports i JOIN files f ON f.id = i.file_id
+        WHERE f.path = 'src/main.rs'`
+    );
+    const lookup = rows.find((r) => r.symbol === 'find_user');
+    assert.ok(lookup, 'aliased item in use_list must be captured');
+    assert.equal(lookup.alias, 'lookup');
+
+    const map = rows.find((r) => r.symbol === 'HashMap');
+    assert.ok(map, 'nested scoped item in use_list must be captured');
+    assert.equal(map.spec, 'std');
+
+    const file = rows.find((r) => r.symbol === 'File');
+    assert.ok(file, 'aliased nested scoped item in use_list must be captured');
+    assert.equal(file.alias, 'FsFile');
+
+    assert.equal(fx.edge('main', 'find_user').confidence, 'EXACT');
   } finally { fx.cleanup(); }
 });
 

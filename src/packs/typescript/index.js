@@ -16,8 +16,10 @@ import { trimEndIndex } from '../../core/text.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
-/** Longest run of modifier keywords worth looking back over (`export default async`). */
-const MODIFIER_WINDOW = 64;
+/** Longest window examined per modifier/decorator step when looking back for JSDoc. */
+const MODIFIER_WINDOW = 256;
+const LEADING_MODIFIER = /(?:^|\s)(export|default|declare|abstract|async|static|public|private|protected|readonly)$/;
+const LEADING_DECORATOR = /(?:^|\s)(@\w+(?:\.\w+)*(?:\([^)]*\))?)$/;
 
 /**
  * Candidate suffixes for an extensionless specifier, in Node's own precedence
@@ -98,24 +100,41 @@ export default {
 
   /** JSDoc immediately preceding the definition, markers stripped. */
   docComment(def, source) {
-    // The definition node starts at `function`/`class`, so any modifiers written
-    // before it sit between the JSDoc and the node. Skipping them is what keeps
-    // `export function` from falling through to the generic extractor, which
-    // does not understand doc tags.
+    // Prevent same-line bleed: in `class C { public static readonly x = 1; }`,
+    // a comment above the line belongs to `C`, not the inline member.
+    const lineStart = def.startByte > 0 ? source.lastIndexOf('\n', def.startByte - 1) + 1 : 0;
+    if (/[{;,]/.test(source.slice(lineStart, def.startByte))) return null;
+
+    // The definition node starts at `function`/`class`, so any modifiers or
+    // decorators written before it sit between the JSDoc and the node. Skipping
+    // them keeps `export default async function` and `@Dec()\nexport class`
+    // from falling through to the generic extractor, which does not understand
+    // doc tags.
     //
-    // Only a short tail is examined. Running these patterns over the whole
-    // prefix made the hook quadratic in file size — it was 40% of total index
-    // time on a large repo (see core/text.js).
+    // Only a bounded window is examined per step. Running regexes over the
+    // whole prefix made this hook quadratic in file size — it was 40% of total
+    // index time on a large repo (see core/text.js).
     let end = trimEndIndex(source, def.startByte);
-    const tail = source.slice(Math.max(0, end - MODIFIER_WINDOW), end);
-    const kept = tail.replace(/(\s|^)(export|default|declare|abstract|async|static|public|private|protected|readonly)+$/, '');
-    end = trimEndIndex(source, end - (tail.length - kept.length));
+    for (let step = 0; step < 16; step++) {
+      const start = Math.max(0, end - MODIFIER_WINDOW);
+      const tail = source.slice(start, end);
+      const m = tail.match(LEADING_MODIFIER) ?? tail.match(LEADING_DECORATOR);
+      if (!m) break;
+      const tokenStart = end - m[1].length;
+      if (tokenStart > 0 && !/\s/.test(source[tokenStart - 1])) break;
+      end = trimEndIndex(source, tokenStart);
+    }
     if (!source.endsWith('*/', end)) return null;
 
     const open = source.lastIndexOf('/**', end - 3);
-    if (open === -1) return null;
+    if (open === -1 || open + 3 > end - 2) return null;
 
     const block = source.slice(open + 3, end - 2);
+    // Reject if a `*/` appears inside: that means `end` closed a plain
+    // `/* ... */` comment and `lastIndexOf('/**')` jumped back to an earlier
+    // JSDoc block.
+    if (block.includes('*/')) return null;
+
     const text = block
       .split('\n')
       .map((l) => l.replace(/^\s*\*\s?/, '').trim())
@@ -224,54 +243,61 @@ export default {
 };
 
 /**
- * tsconfig `paths` aliases, read once per process.
+ * tsconfig `paths` aliases, cached per resolve pass (`ctx`).
+ *
+ * Keying on `ctx` avoids re-reading tsconfig on every import while ensuring
+ * edits to `tsconfig.json`/`jsconfig.json` take effect on the next pass in
+ * `serve`/`watch`.
  *
  * Path aliases are extremely common in real TypeScript projects and every
  * aliased import is a cross-file edge. Without this, a repo using `@/components`
  * throughout would have essentially no EXACT internal edges — the graph would
  * technically work while being useless.
  */
-let aliasCache = null;
+const aliasCache = new WeakMap();
 
 function loadAliases(ctx) {
-  if (aliasCache && aliasCache.root === ctx.root) return aliasCache.entries;
+  const cacheable = ctx !== null && typeof ctx === 'object';
+  if (cacheable && aliasCache.has(ctx)) return aliasCache.get(ctx);
 
   const entries = [];
-  for (const name of ['tsconfig.json', 'jsconfig.json']) {
-    const file = path.join(ctx.root, name);
-    let raw;
-    try {
-      raw = fs.readFileSync(file, 'utf8');
-    } catch {
-      continue;
-    }
+  if (ctx?.root) {
+    for (const name of ['tsconfig.json', 'jsconfig.json']) {
+      const file = path.join(ctx.root, name);
+      let raw;
+      try {
+        raw = fs.readFileSync(file, 'utf8');
+      } catch {
+        continue;
+      }
 
-    let config;
-    try {
-      config = JSON.parse(stripJsonComments(raw));
-    } catch {
-      // tsconfig files tolerate trailing commas and comments that JSON does not.
-      // A malformed one is not worth failing the whole index over.
-      continue;
-    }
+      let config;
+      try {
+        config = JSON.parse(stripJsonComments(raw));
+      } catch {
+        // tsconfig files tolerate trailing commas and comments that JSON does not.
+        // A malformed one is not worth failing the whole index over.
+        continue;
+      }
 
-    const opts = config.compilerOptions ?? {};
-    const baseUrl = (opts.baseUrl ?? '.').replace(/\\/g, '/').replace(/^\.\//, '');
-    const prefix = baseUrl === '.' || baseUrl === '' ? '' : baseUrl.replace(/\/$/, '') + '/';
+      const opts = config.compilerOptions ?? {};
+      const baseUrl = (opts.baseUrl ?? '.').replace(/\\/g, '/').replace(/^\.\//, '');
+      const prefix = baseUrl === '.' || baseUrl === '' ? '' : baseUrl.replace(/\/$/, '') + '/';
 
-    for (const [pattern, targets] of Object.entries(opts.paths ?? {})) {
-      if (!Array.isArray(targets) || !targets.length) continue;
-      entries.push({
-        prefix: pattern.replace(/\*$/, ''),
-        wildcard: pattern.endsWith('*'),
-        targets: targets.map((t) => prefix + t.replace(/\*$/, '').replace(/^\.\//, '')),
-      });
+      for (const [pattern, targets] of Object.entries(opts.paths ?? {})) {
+        if (!Array.isArray(targets) || !targets.length) continue;
+        entries.push({
+          prefix: pattern.replace(/\*$/, ''),
+          wildcard: pattern.endsWith('*'),
+          targets: targets.map((t) => prefix + t.replace(/\*$/, '').replace(/^\.\//, '')),
+        });
+      }
     }
   }
 
   // Longest prefix first, so '@app/models' beats '@app/' when both are defined.
   entries.sort((a, b) => b.prefix.length - a.prefix.length);
-  aliasCache = { root: ctx.root, entries };
+  if (cacheable) aliasCache.set(ctx, entries);
   return entries;
 }
 

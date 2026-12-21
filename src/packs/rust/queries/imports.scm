@@ -21,6 +21,22 @@
     list: (use_list (identifier) @symbol))) @import
 
 (use_declaration
+  argument: (scoped_use_list
+    path: (_) @source
+    list: (use_list
+      (use_as_clause
+        path: [(identifier) @symbol
+               (scoped_identifier name: (identifier) @symbol)]
+        alias: (identifier) @alias)))) @import
+
+(use_declaration
+  argument: (scoped_use_list
+    path: (_) @source
+    list: (use_list
+      (scoped_identifier
+        name: (identifier) @symbol)))) @import
+
+(use_declaration
   argument: (use_wildcard
     (scoped_identifier) @source)) @import
 

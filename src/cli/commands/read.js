@@ -56,10 +56,12 @@ export async function run(args) {
 function parseLocation(q) {
   const m = q.match(/^(.+?):(\d+)(?:-(\d+))?$/);
   if (!m) return null;
+  const start = Math.max(1, Number(m[2]));
+  const end = Math.max(start, m[3] ? Number(m[3]) : start);
   return {
-    path: m[1].replace(/\\/g, '/'),
-    start: Number(m[2]),
-    end: m[3] ? Number(m[3]) : Number(m[2]),
+    path: m[1].replace(/\\/g, '/').replace(/^\.\//, ''),
+    start,
+    end,
   };
 }
 

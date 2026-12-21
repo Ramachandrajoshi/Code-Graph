@@ -9,8 +9,13 @@
 
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { createRequire } from 'node:module';
 import { buildFixture } from './fixture.js';
+import { Resolver } from '../src/core/resolve.js';
+import { Indexer } from '../src/core/indexer.js';
+import { DEFAULTS } from '../src/core/config.js';
 
 const require = createRequire(import.meta.url);
 const skip = (() => {
@@ -398,5 +403,194 @@ test('node: builtins classify as a node ecosystem', opts, async () => {
     const imp = fx.importOf('src/a.ts', 'node:fs');
     assert.equal(imp.ecosystem, 'node');
     assert.equal(imp.ext_package, 'fs', 'the node: prefix is stripped from the package');
+  } finally { fx.cleanup(); }
+});
+
+// ------------------------------------------------- Resolution quality regressions
+
+test('builtin method and static calls are not hijacked by unrelated project symbols', opts, async () => {
+  // Previously `_asBuiltin` only ran AFTER repo-wide INFERRED name matching, so
+  // `arr.push()`, `m.get()`, or `Array.from()` got mis-wired as INFERRED edges
+  // to any unrelated project function named `push`, `get`, or `from`. Local and
+  // explicitly imported symbols must still win as EXACT.
+  const fx = await buildFixture({
+    'package.json': '{"name":"t"}',
+    'src/unrelated.js': [
+      'export function push(x) { return x; }',
+      'export function get(k) { return k; }',
+      'export function from(xs) { return xs; }',
+      'export function customFilter(xs) { return xs; }',
+    ].join('\n') + '\n',
+    'src/imported.js': 'export function map(xs) { return xs; }\n',
+    'src/app.js': [
+      "import { map } from './imported';",
+      'function filter(xs) { return xs; }',
+      'export function run(arr, m, raw) {',
+      '  arr.push(1);',
+      '  m.get("a");',
+      '  const copy = Array.from(raw);',
+      '  return map(filter(copy));',
+      '}',
+    ].join('\n') + '\n',
+  });
+  try {
+    const edges = fx.edgesFrom('run');
+    const internalTargets = edges.filter((e) => e.dst_name).map((e) => `${e.dst_path}:${e.dst_name}:${e.confidence}`);
+
+    // None of arr.push / m.get / Array.from may point at src/unrelated.js.
+    assert.equal(fx.edge('run', 'push'), undefined, 'arr.push() must resolve as builtin, not INFERRED to unrelated push()');
+    assert.equal(fx.edge('run', 'get'), undefined, 'm.get() must resolve as builtin, not INFERRED to unrelated get()');
+    assert.equal(fx.edge('run', 'from'), undefined, 'Array.from() must resolve as builtin, not INFERRED to unrelated from()');
+
+    // All three must become builtin external edges rather than unresolved.
+    const builtinNames = new Set(edges.filter((e) => e.ecosystem === 'builtin').map((e) => e.ext_symbol));
+    assert.ok(builtinNames.has('push'), 'arr.push() classified as builtin');
+    assert.ok(builtinNames.has('get'), 'm.get() classified as builtin');
+    assert.ok(builtinNames.has('from'), 'Array.from() classified as builtin');
+
+    // Imported `map` and local `filter` still win as EXACT.
+    assert.ok(internalTargets.includes('src/imported.js:map:EXACT'), 'explicitly imported symbol wins over builtin');
+    assert.ok(internalTargets.includes('src/app.js:filter:EXACT'), 'same-file local symbol wins over builtin');
+  } finally { fx.cleanup(); }
+});
+
+test('function-local symbols stay lexical and test files do not beat src files for INFERRED edges', opts, async () => {
+  // Function-local helpers and inline object-literal keys in one file cannot be
+  // called from another file, so keeping them out of repo-wide `byName` stops
+  // them from hijacking unrelated references. Likewise, when a primary `src/`
+  // caller has ambiguous INFERRED candidates across `test/`/`__mocks__/` and
+  // `src/`, the primary source candidate must win even if the mock appears first.
+  const fx = await buildFixture({
+    'package.json': '{"name":"t"}',
+    '__mocks__/util.js': 'export function sharedUtil() { return "mock"; }\n',
+    'src/other.js': [
+      'export function outer() {',
+      '  function privateInner() { return 1; }',
+      '  const cfg = { inlineKey: 42 };',
+      '  return privateInner() + cfg.inlineKey;',
+      '}',
+    ].join('\n') + '\n',
+    'src/util.js': 'export function sharedUtil() { return "real"; }\n',
+    'src/app.js': [
+      'export function run(obj) {',
+      '  privateInner();',
+      '  obj.inlineKey();',
+      '  return sharedUtil();',
+      '}',
+    ].join('\n') + '\n',
+  });
+  try {
+    // Same-file call inside `outer` still resolves lexically to `privateInner`.
+    assert.equal(fx.edge('outer', 'privateInner')?.confidence, 'EXACT',
+      'function-local symbol still resolves inside its own file');
+
+    // Cross-file calls must NOT resolve to another file's function-local helper or object key.
+    assert.equal(fx.edge('run', 'privateInner'), undefined,
+      'function-local helper in another file must not win a cross-file INFERRED edge');
+    assert.equal(fx.edge('run', 'inlineKey'), undefined,
+      'inline object-literal key inside a function must not win a cross-file INFERRED edge');
+
+    // Primary source beats __mocks__/ even though __mocks__/ sorts earlier.
+    const sharedEdge = fx.edge('run', 'sharedUtil');
+    assert.ok(sharedEdge, 'sharedUtil still resolves as INFERRED');
+    assert.equal(sharedEdge.confidence, 'INFERRED');
+    assert.equal(sharedEdge.dst_path, 'src/util.js',
+      'src/ caller must prefer src/util.js over __mocks__/util.js');
+  } finally { fx.cleanup(); }
+});
+
+test('incremental update re-resolves previously-external imports when target file is added', opts, async () => {
+  // Before `src/helper.ts` exists, `@app/helper` falls through to an external
+  // npm package. Adding `src/helper.ts` later must reset and re-resolve that
+  // import to an EXACT internal edge and prune the now-orphaned external row.
+  const fx = await buildFixture({
+    'package.json': '{"name":"t"}',
+    'tsconfig.json': JSON.stringify({
+      compilerOptions: { baseUrl: '.', paths: { '@app/*': ['src/*'] } },
+    }),
+    'src/main.ts': "import { helper } from '@app/helper';\nexport function run() { return helper(); }\n",
+  });
+  try {
+    assert.equal(fx.importOf('src/main.ts', '@app/helper').ext_package, '@app/helper',
+      'before target exists, alias falls back to external');
+
+    fs.writeFileSync(
+      path.join(fx.root, 'src', 'helper.ts'),
+      'export function helper(): number { return 42; }\n'
+    );
+
+    await new Indexer({
+      store: fx.store,
+      config: { ...DEFAULTS, root: fx.root, dir: path.join(fx.root, '.cgraph') },
+      registry: fx.registry,
+    }).run();
+
+    const imp = fx.importOf('src/main.ts', '@app/helper');
+    assert.equal(imp.resolved_path, 'src/helper.ts',
+      'previously-external import must re-resolve to the newly added file');
+    assert.equal(imp.external_id, null, 'stale external_id must be cleared');
+    assert.equal(fx.edge('run', 'helper')?.confidence, 'EXACT',
+      'call through the re-resolved import must become EXACT');
+
+    const orphaned = fx.store.get("SELECT id FROM externals WHERE package = '@app/helper'");
+    assert.equal(orphaned, undefined, 'orphaned external row must be pruned after full resolve');
+  } finally { fx.cleanup(); }
+});
+
+test('multi-file wildcard resolveImport resolves symbols across all returned files as EXACT', opts, async () => {
+  // Languages whose imports name a package or namespace (C# `using`, Go/Java
+  // wildcard packages) span multiple files. `resolveImport` returning
+  // `{ files: [...], wildcard: true }` must bring symbols from every file in
+  // the list into EXACT scope, and `ctx.findNamespaces` must return all files
+  // declaring the same namespace.
+  const fx = await buildFixture({
+    'package.json': '{"name":"t"}',
+    'src/ns/alpha.js': 'export function alphaSym() { return 1; }\n',
+    'src/ns/beta.js': 'export function betaSym() { return 2; }\n',
+    'src/consumer.js': "import 'my-ns';\nexport function useBoth() { return alphaSym() + betaSym(); }\n",
+  });
+  try {
+    // Register a shared module/namespace node on both target files so
+    // ctx.findNamespaces('MyApp.Domain') returns both paths.
+    const alphaFile = fx.store.getFileByPath('src/ns/alpha.js');
+    const betaFile = fx.store.getFileByPath('src/ns/beta.js');
+    for (const f of [alphaFile, betaFile]) {
+      fx.store.insertNode({
+        fileId: f.id, kind: 'module', name: 'MyApp.Domain', qname: `${f.path}::MyApp.Domain`,
+        startLine: 1, endLine: 1, startByte: 0, endByte: 10,
+      });
+    }
+
+    const jsPack = fx.registry.packFor('javascript');
+    let foundNsFiles = null;
+    const wrappedRegistry = {
+      packFor(lang) {
+        const base = fx.registry.packFor(lang);
+        if (lang !== 'javascript') return base;
+        return {
+          ...jsPack,
+          resolveImport(spec, fromPath, ctx) {
+            if (spec === 'my-ns') {
+              foundNsFiles = ctx.findNamespaces('MyApp.Domain');
+              return { files: foundNsFiles, wildcard: true };
+            }
+            return jsPack.resolveImport(spec, fromPath, ctx);
+          },
+        };
+      },
+    };
+
+    new Resolver({
+      store: fx.store,
+      config: { ...DEFAULTS, root: fx.root, dir: path.join(fx.root, '.cgraph') },
+      registry: wrappedRegistry,
+    }).run();
+
+    assert.deepEqual([...foundNsFiles].sort(), ['src/ns/alpha.js', 'src/ns/beta.js'],
+      'ctx.findNamespaces must return every file declaring the namespace');
+    assert.equal(fx.edge('useBoth', 'alphaSym')?.confidence, 'EXACT',
+      'symbol from first namespace file resolves as EXACT');
+    assert.equal(fx.edge('useBoth', 'betaSym')?.confidence, 'EXACT',
+      'symbol from second namespace file resolves as EXACT');
   } finally { fx.cleanup(); }
 });

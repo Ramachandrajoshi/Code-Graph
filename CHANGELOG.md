@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-12-21
+### Graph & MCP
+- **Deduplicated `callees` and `explore` output with call counts.** Repeated
+  calls to the same internal function or external/builtin helper now collapse
+  into a single row with a `(Nx)` site count and weakest-link confidence
+  (`MAX(confidence)`), matching `callers` — cutting callee response tokens by
+  ~53% on large functions and preventing repeated builtin calls from starving
+  `limit`.
+- **`exact` and `limit` honored across all graph directions.** `callees()` now
+  supports `minConfidence: 'EXACT'`, wired through both MCP `map`
+  (`callees`/`explore`) and CLI `cgraph graph` (`--dir callees|explore --exact`),
+  and MCP `map` now honors `limit` on `callers`, `callees`, `importers`, and
+  `impact`.
+- **Dot-qualified lookups (`Class.method`) and zero false ambiguity.**
+  `findSymbol` now resolves `.` / `::` / `#` member qualifiers interchangeably
+  (so `Store.open` resolves `Store#open`), and runs exact boundary-suffix
+  matches before prefix matches so exact qualified lookups no longer emit
+  spurious ambiguity warnings for child object-literal fields or nested helpers.
+
+### Search
+- **Dot-qualified boost & qualified typo suggestions.** `find` now recognizes
+  `Class.method` at qualifier boundaries instead of penalizing it against
+  `Class#method`, and `suggestSymbols` falls back to the leaf segment for
+  qualified typos (e.g. `Store.clos` -> `Store#close`).
+- **No bogus hits on nonexistent compound identifiers.** Single multi-word
+  identifiers that do not exist (`not_found_anywhere_12345`,
+  `handleFakeNonexistentRequest`) no longer flood weak partial OR body matches,
+  allowing `find` to cleanly fall back to literal text search or suggestions.
+- **Better ranking for file paths, inline object keys, and tests.** File-path
+  queries (`src/core/rank.js`) rank symbols in that file first instead of
+  treating the file extension as a member name; function-scoped object-literal
+  fields, inline object-literal callbacks, and test/fixture paths are demoted
+  so they no longer crowd out production symbols.
+
+### Docs
+- Added end-to-end workflow token comparison (7 tasks, 14 tool calls, with and
+  without MCP schema overhead) to `README.md`.
+
 ## [0.9.0] — 2026-12-21
 ### Agents & Skills
 - **First-class installation for Antigravity, Pi, Codex, and Gemini CLI**
@@ -485,7 +523,8 @@ Initial release.
 - The `elm` and `ql` grammars are broken in that release and are refused with an
   explanatory message rather than an empty one.
 
-[Unreleased]: https://github.com/Ramachandrajoshi/Code-Graph/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/Ramachandrajoshi/Code-Graph/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/Ramachandrajoshi/Code-Graph/releases/tag/v0.10.0
 [0.9.0]: https://github.com/Ramachandrajoshi/Code-Graph/releases/tag/v0.9.0
 [0.8.0]: https://github.com/Ramachandrajoshi/Code-Graph/releases/tag/v0.8.0
 [0.7.0]: https://github.com/Ramachandrajoshi/Code-Graph/releases/tag/v0.7.0

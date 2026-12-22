@@ -379,7 +379,7 @@ const CLAUDE_SETTINGS_FILE = '.claude/settings.json';
 // Exactly the tools the server exposes (see mcp/tools.js). A pre-approval for a
 // tool that does not exist is not harmless: it is a standing grant that a
 // future tool of that name would inherit without anyone deciding it should.
-const CLAUDE_TOOLS = ['map', 'find'].map((t) => `mcp__cgraph__${t}`);
+const CLAUDE_TOOL_NAMES = ['map', 'find'];
 
 /**
  * Pre-approve the cgraph MCP server and its tools in Claude Code's shared,
@@ -425,7 +425,7 @@ export function writeClaudeSettings(root, { serverName = 'cgraph' } = {}) {
 
   json.permissions ??= {};
   json.permissions.allow ??= [];
-  for (const tool of CLAUDE_TOOLS) {
+  for (const tool of CLAUDE_TOOL_NAMES.map((t) => `mcp__${serverName}__${t}`)) {
     if (!json.permissions.allow.includes(tool)) {
       json.permissions.allow.push(tool);
       changed = true;
@@ -456,11 +456,11 @@ export function instructionBlock() {
   return `${MARK_START}
 ## Code navigation: ALWAYS use cgraph first
 
-This repo has a \`cgraph\` index. **Before \`grep\`, \`glob\`, \`ls\`, or whole-file reads**, call the \`cgraph\` MCP tools:
+This repo has a \`cgraph\` index. **Before \`grep\`, \`glob\`, \`ls\`, or whole-file reads**, call the \`cgraph\` MCP tools (\`mcp__cgraph__find\`, \`mcp__cgraph__map\`):
 
-- \`find(query=...)\` — symbols (\`"handleLogin"\`, \`"Store.open"\`), concepts (\`"retry failed upload"\`), or quoted literals (\`'"connection refused"'\`). Returns \`path:start-end\` lines.
+- \`find(query=...)\` — symbols (\`"Store.open"\`), concepts (\`"retry upload"\`), or quoted literals (\`'"timeout"'\`); returns \`path:start-end\`.
 - \`map(path=...)\` — outline repo (omit \`path\`), dir, or file before reading.
-- \`map(symbol=..., direction=...)\` — \`explore\` (callers+callees), \`impact\` (before editing shared code), \`callers\`, \`callees\`, \`importers\`, \`path\` (\`to\`).
+- \`map(symbol=..., direction=...)\` — \`explore\` (callers+callees), \`impact\`, \`callers\`, \`callees\`, \`importers\`, \`path\` (\`to\`).
 
 Read only returned \`path:start-end\` lines; use \`grep\`/\`glob\` only for regex, unindexed files, or empty \`find\`. Pass \`path\` OR \`symbol\` to \`map\`, never both. Verify \`!\` **inferred** edges. Auto-refreshes (\`cgraph update\`). No MCP? CLI: \`cgraph find|map|graph|read\`.
 ${MARK_END}`;

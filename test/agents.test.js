@@ -370,6 +370,18 @@ test('running writeClaudeSettings twice changes nothing the second time', () => 
   } finally { cleanup(root); }
 });
 
+test('writeClaudeSettings scopes pre-approved tool names to a custom serverName', () => {
+  // Pre-approving hardcoded mcp__cgraph__* when registered under a custom name
+  // would leave the actual tools unapproved behind a permission prompt.
+  const root = makeRepo();
+  try {
+    writeClaudeSettings(root, { serverName: 'mygraph' });
+    const json = readJson(root, '.claude/settings.json');
+    assert.deepEqual(json.enabledMcpjsonServers, ['mygraph']);
+    assert.deepEqual(json.permissions.allow.sort(), ['mcp__mygraph__find', 'mcp__mygraph__map']);
+  } finally { cleanup(root); }
+});
+
 // ---------------------------------------------------------------- instructions
 
 test('the instruction block names the tools and the grep replacement', () => {

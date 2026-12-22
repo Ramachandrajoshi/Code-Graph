@@ -40,6 +40,13 @@ export function toolDefinitions({ embeddingsEnabled = false } = {}) {
   // the client and are not part of what the model is charged for.
   const annotations = { readOnlyHint: true };
 
+  // Claude Code defers MCP tools behind ToolSearch by default, leaving built-in
+  // Grep/Glob/Read eagerly loaded while cgraph stays hidden until the model
+  // explicitly searches for it. Since cgraph exposes only two small tools whose
+  // whole purpose is replacing that first-turn grep/glob reflex, opt them into
+  // eager loading via the standard MCP `_meta` field (ignored by other clients).
+  const _meta = { 'anthropic/alwaysLoad': true };
+
   const tools = [
     {
       name: 'map',
@@ -54,6 +61,7 @@ export function toolDefinitions({ embeddingsEnabled = false } = {}) {
         'or `explore` (callers+callees with line ranges). Run `impact` before editing ' +
         'shared code. Edges marked "!" are inferred from a name match, not proven — verify them.',
       annotations,
+      _meta,
       inputSchema: {
         type: 'object',
         properties: {
@@ -87,6 +95,7 @@ export function toolDefinitions({ embeddingsEnabled = false } = {}) {
         'enclosing symbol. Searches names, signatures, docs, and function bodies; returns ' +
         'ranked path:start-end ranges to read directly.',
       annotations,
+      _meta,
       inputSchema: {
         type: 'object',
         properties: {

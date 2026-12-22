@@ -210,6 +210,19 @@ test('every tool is declared read-only', () => {
   }
 });
 
+test('core tools opt into eager loading so Claude Code does not defer them behind ToolSearch', () => {
+  // Claude Code defers MCP tools behind ToolSearch by default, leaving built-in
+  // Grep/Glob eagerly loaded while cgraph stays hidden until searched. Marking
+  // the two core tools with `_meta['anthropic/alwaysLoad']` loads them on turn 1.
+  const tools = toolDefinitions({ embeddingsEnabled: true });
+  for (const name of ['map', 'find']) {
+    const tool = tools.find((t) => t.name === name);
+    assert.equal(tool._meta?.['anthropic/alwaysLoad'], true, `${name} must set anthropic/alwaysLoad`);
+  }
+  const similar = tools.find((t) => t.name === 'similar');
+  assert.equal(similar._meta?.['anthropic/alwaysLoad'], undefined, 'optional similar stays deferred');
+});
+
 test('initialize carries short server instructions', opts, async () => {
   // A client that defers tool schemas keeps THIS in context instead of them and
   // uses it to decide when to load the tools. Absent, nothing tells the agent

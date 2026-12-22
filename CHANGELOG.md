@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Fixed
+- **Eager MCP tool loading in Claude Code (`_meta['anthropic/alwaysLoad']`).**
+  Added `_meta: { 'anthropic/alwaysLoad': true }` to `map` and `find` in
+  `tools/list` so Claude Code v2.1+ loads both core tools directly into the
+  active tool palette on turn 1 instead of deferring them behind `ToolSearch`
+  (where built-in `Grep`/`Glob` won by default).
+- **Claude Code instructions and custom `serverName` pre-approval.** Named
+  `mcp__cgraph__find` and `mcp__cgraph__map` explicitly in the generated
+  instruction block (`CLAUDE.md` / `AGENTS.md`), and scoped
+  `writeClaudeSettings()` tool allow-list entries to the configured
+  `serverName`.
 
 ## [0.10.1] — 2026-12-21
 ### Agents, Skills & MCP

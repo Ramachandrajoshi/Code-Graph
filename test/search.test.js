@@ -793,6 +793,17 @@ test('a nonexistent compound identifier does not flood bogus partial matches', o
   try {
     assert.equal(search(fx.store, 'not_found_anywhere_12345').length, 0);
     assert.equal(search(fx.store, 'handleFakeNonexistentRequest').length, 0);
+
+    // The same must hold on a Node whose SQLite lacks FTS5 (22.13 among them),
+    // where term weights come from a LIKE scan instead of the FTS vocabulary.
+    // Forced here so the degraded path is exercised on every Node in CI, not
+    // only on the one build that happens to lack FTS5.
+    fx.store.ensureSearchIndex({ forceNoFts: true });
+    assert.equal(fx.store.hasFts5, false);
+    assert.equal(search(fx.store, 'not_found_anywhere_12345').length, 0);
+    assert.equal(search(fx.store, 'handleFakeNonexistentRequest').length, 0);
+    // A real compound name must still be found without FTS5.
+    assert.equal(search(fx.store, 'requestHandler')[0]?.node.name, 'requestHandler');
   } finally { fx.cleanup(); }
 });
 

@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Fixed
+- **Bogus partial matches for nonexistent identifiers on Node builds without
+  FTS5 (Node 22.13 among them).** Without FTS5 every query word weighed the
+  same, so a missing compound name like `handleFakeNonexistentRequest` reached
+  the coverage floor on its two common words and returned `requestHandler`
+  instead of nothing, which also blocked `find`'s literal-text fallback and
+  typo suggestions. Word weights on this path now come from how many symbols
+  use each word (names, qualified names, signatures and docs, in one scan), so
+  results match builds that have FTS5. The search test now also runs the
+  degraded path on every Node, not only on the one build that lacks FTS5.
 
 ## [0.10.2] — 2026-12-22
 ### Fixed

@@ -261,11 +261,16 @@ function analyze(store, q) {
   }
   words = words.slice(0, 10);
 
-  const total = store.hasFts5 ? store.ftsSize() : 0;
-  const terms = words.map((raw) => {
-    const st = stem(raw);
-    return { raw, stem: st, idf: inverseFrequency(store, st, total) };
-  });
+  let terms;
+  if (store.hasFts5) {
+    const total = store.ftsSize();
+    terms = words.map((raw) => {
+      const st = stem(raw);
+      return { raw, stem: st, idf: inverseFrequency(store, st, total) };
+    });
+  } else {
+    terms = likeFrequencies(store, words);
+  }
 
   // Detect a file-path query like `src/core/rank.js` (contains a path
   // separator and no `::`/`#` member qualifier after it) so we rank symbols in
@@ -306,6 +311,51 @@ function inverseFrequency(store, term, total) {
     return 1;
   }
   return Math.log(1 + total / (1 + Math.min(df, total)));
+}
+
+/**
+ * Term weights for builds without FTS5, where there is no vocabulary table.
+ *
+ * Without this every word weighed 1, so the words of a compound identifier
+ * that occur nowhere in the repository counted no more than the common ones
+ * that do. `handleFakeNonexistentRequest` then matched `requestHandler` on
+ * two of four equal words — exactly the coverage floor — and the same query
+ * that finds nothing on a Node with FTS5 returned a bogus hit on Node 22.13.
+ *
+ * Document frequency is counted over the same columns `likeMatches` searches
+ * (bodies are not indexed without FTS5), in one scan for all words.
+ */
+function likeFrequencies(store, words) {
+  const stems = words.map((raw) => stem(raw));
+  const flat = (idf) => words.map((raw, i) => ({ raw, stem: stems[i], idf }));
+  if (!stems.length) return [];
+
+  const cols = ['n.name', 'n.qname', 'n.signature', 'n.doc'];
+  const sums = [];
+  const params = [];
+  for (const st of stems) {
+    const like = `%${escapeLike(st)}%`;
+    sums.push(`SUM(CASE WHEN ${cols.map((c) => `${c} LIKE ? ESCAPE '\\'`).join(' OR ')} THEN 1 ELSE 0 END)`);
+    params.push(like, like, like, like);
+  }
+
+  let row;
+  try {
+    row = store.get(
+      `SELECT COUNT(*) AS total, ${sums.map((s, i) => `${s} AS df${i}`).join(', ')}
+         FROM nodes n WHERE n.kind != 'module'`,
+      ...params
+    );
+  } catch {
+    return flat(1);
+  }
+  const total = row?.total ?? 0;
+  if (!total) return flat(1);
+
+  return words.map((raw, i) => {
+    const df = Math.min(row[`df${i}`] ?? 0, total);
+    return { raw, stem: stems[i], idf: Math.log(1 + total / (1 + df)) };
+  });
 }
 
 // ---------------------------------------------------------------------------

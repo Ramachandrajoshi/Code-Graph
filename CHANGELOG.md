@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [0.10.3] — 2026-12-23
 ### Fixed
 - **Bogus partial matches for nonexistent identifiers on Node builds without
   FTS5 (Node 22.13 among them).** Without FTS5 every query word weighed the
@@ -572,7 +574,8 @@ Initial release.
 - The `elm` and `ql` grammars are broken in that release and are refused with an
   explanatory message rather than an empty one.
 
-[Unreleased]: https://github.com/Ramachandrajoshi/Code-Graph/compare/v0.10.2...HEAD
+[Unreleased]: https://github.com/Ramachandrajoshi/Code-Graph/compare/v0.10.3...HEAD
+[0.10.3]: https://github.com/Ramachandrajoshi/Code-Graph/releases/tag/v0.10.3
 [0.10.2]: https://github.com/Ramachandrajoshi/Code-Graph/releases/tag/v0.10.2
 [0.10.1]: https://github.com/Ramachandrajoshi/Code-Graph/releases/tag/v0.10.1
 [0.10.0]: https://github.com/Ramachandrajoshi/Code-Graph/releases/tag/v0.10.0
